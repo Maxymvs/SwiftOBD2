@@ -206,6 +206,7 @@ class OBDMessageProcessor {
     /// The exchange in progress: the command last armed and every response its slots consumed.
     private var exchange: OBDOwedAnswerTracker?
     private var exchangeCommand: String?
+    private var exchangeRequiresWholePrompt = false
     private var exchangeGeneration: Int?
     /// ECU replies owed to ended exchanges, including across adapter probes.
     private var abandonedExchanges: [OBDOwedAnswerTracker] = []
@@ -349,6 +350,7 @@ class OBDMessageProcessor {
         if let exchangeCommand { lastAbandonedCommand = exchangeCommand }
         exchange = nil
         exchangeCommand = nil
+        exchangeRequiresWholePrompt = false
         exchangeGeneration = nil
     }
 
@@ -376,14 +378,16 @@ class OBDMessageProcessor {
     /// Arms before writing, waiting only when a proven stream still has matching ECU debt.
     /// An ordinary caller waits up to one P2* window. An explicit caller deadline takes
     /// precedence if earlier, and a link reset invalidates an in-progress wait.
-    func beginRequestWaitingForECU(command: String, deadline: TimeInterval? = nil) async throws -> RequestToken {
+    func beginRequestWaitingForECU(
+        command: String, deadline: TimeInterval? = nil, requiresWholePrompt: Bool = false
+    ) async throws -> RequestToken {
         let compact = Self.compacted(command)
         let link = lock.withLock { linkGeneration }
         let end = min(deadline ?? .infinity, clock() + OBDOwedAnswerTracker.pendingWindow)
         while true {
             try Task.checkCancellation()
             do {
-                return try arm(kind: .command, command: compact, expectedLink: link)
+                return try arm(kind: .command, command: compact, expectedLink: link, requiresWholePrompt: requiresWholePrompt)
             } catch OBDStreamError.ecuResponsePending {
                 let remaining = end - clock()
                 guard remaining > 0 else { throw OBDStreamError.ecuResponsePending }
@@ -408,7 +412,9 @@ class OBDMessageProcessor {
         try arm(kind: .continuation, command: nil)
     }
 
-    private func arm(kind: SlotKind, command: String?, expectedLink: Int? = nil) throws -> RequestToken {
+    private func arm(
+        kind: SlotKind, command: String?, expectedLink: Int? = nil, requiresWholePrompt: Bool = false
+    ) throws -> RequestToken {
         var superseded: CheckedContinuation<[String], Error>?
         var token: RequestToken?
         var delivery = Delivery.none
@@ -443,6 +449,7 @@ class OBDMessageProcessor {
             case .command:
                 exchange = OBDOwedAnswerTracker(command: command)
                 exchangeCommand = command
+                exchangeRequiresWholePrompt = requiresWholePrompt
                 exchangeGeneration = currentGeneration + 1
             case .continuation:
                 // A listen continues the exchange it follows.
@@ -785,11 +792,15 @@ class OBDMessageProcessor {
             } else {
                 exchange = tracker
             }
-            let ambiguous = filtered.ambiguousCurrent
+            let strict = request.kind != .probe && exchangeRequiresWholePrompt
+            var ambiguous = filtered.ambiguousCurrent
             if lines.count < originalCount {
                 wireLog.record(.discardedLateResponse(byteCount: length))
                 // The old answer may share a prompt with the adapter echoing the new write.
                 if !ambiguous, lines.allSatisfy({ Self.compacted($0) == request.command }) { continue }
+                // A 29-bit addressed exchange or recovery needs the whole prompt as evidence;
+                // a stale frame in the same prompt cannot be discarded to make it pass.
+                ambiguous = ambiguous || strict
             }
             // A damaged prompt cannot prove the stream, even if it included adapter text
             // that would have answered the probe on its own. Keep listening for a clean one.
@@ -810,7 +821,7 @@ class OBDMessageProcessor {
                     markDirtyLocked(unanswered: request.command)
                     outcome = .failure(BLEManagerError.noData)
                 }
-            } else if lines.first?.uppercased().contains("NO DATA") == true {
+            } else if lines.first?.uppercased().contains("NO DATA") == true, !strict || lines.count == 1 {
                 outcome = .failure(BLEManagerError.noData)
             } else {
                 outcome = .success(lines)
@@ -890,8 +901,13 @@ class OBDMessageProcessor {
             if let reported = OEMAddressingGate.reportedProtocol(answers) {
                 legacyFraming = reported.map { OEMAddressingGate.admittedShapes($0).contains(.legacy) }
             }
-        case OEMAddressingGate.reset where OEMAddressingGate.isResetBanner(lines):
-            legacyFraming = nil
+        case OEMAddressingGate.reset:
+            let answer = BLECommandExchange.answerLines(to: command, from: lines)
+            if exchangeRequiresWholePrompt
+                ? OEMAddressingGate.isCompleteResetBanner(answer)
+                : OEMAddressingGate.isResetBanner(answer) {
+                legacyFraming = nil
+            }
         case OEMAddressingGate.functionalProbe where legacyFraming == nil:
             if OEMReply.isPositiveSupportedPIDsAnswer(lines, shapes: [.can11Bit, .can29Bit]) {
                 legacyFraming = false
@@ -994,6 +1010,13 @@ class OBDMessageProcessor {
 
     // MARK: - reset
 
+    /// Run a synchronous consumer before a link reset can invalidate this response.
+    func withCurrentRequest(_ token: RequestToken, _ body: () -> Void) {
+        lock.withLock {
+            if pendingRequest?.generation == token.generation { body() }
+        }
+    }
+
     /// Full reset, called when the link goes away or a new one starts. Bumps the generation to
     /// invalidate all outstanding tokens and cancels any suspended continuation. A new link
     /// starts clean: nothing written on the old one can be answered on it.
@@ -1017,6 +1040,7 @@ class OBDMessageProcessor {
         lastByteAt = -.infinity
         exchange = nil
         exchangeCommand = nil
+        exchangeRequiresWholePrompt = false
         exchangeGeneration = nil
         abandonedExchanges.removeAll()
         lastAbandonedCommand = nil

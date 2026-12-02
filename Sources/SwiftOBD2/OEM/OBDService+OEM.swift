@@ -16,7 +16,52 @@ enum OEMTransportError: Error, Equatable {
     case deadlineExpired
 }
 
+/// Positive qualification binds the actual vehicle link, adapter and connection epoch, and
+/// exact selected protocol. It cannot be applied after disconnect or to another setup.
+struct OEM29BitSession: Equatable, Sendable {
+    let vehicleLinkID: UUID
+    let adapterConnection: OBDAdapterConnectionSnapshot
+    let obdProtocol: PROTOCOL
+
+    init?(_ connection: OBDService.ManufacturerDataConnection) {
+        let stamp = connection.adapterConnection
+        guard let peripheralID = stamp.peripheralID, connection.link.adapterID == peripheralID,
+              stamp.epoch != nil, let obdProtocol = connection.obdProtocol,
+              obdProtocol == .protocol7 || obdProtocol == .protocol9 else { return nil }
+        self.vehicleLinkID = connection.link.id
+        self.adapterConnection = stamp
+        self.obdProtocol = obdProtocol
+    }
+}
+
+typealias OEM29BitQualifier = @Sendable (OEM29BitSession) -> OEM29BitQualification?
+
+struct OEM29BitQualification: Sendable {
+    let session: OEM29BitSession
+
+    /// The live rule is deliberately empty until a measured adapter/firmware record is
+    /// available. Identity banners and generic 29-bit OBD operation are insufficient.
+    /// Tests can inject a positive record through the internal service initializer.
+    static let measured: OEM29BitQualifier = { _ in nil }
+}
+
 extension OBDService {
+    /// Whether this exact vehicle link has a measured 29-bit manufacturer-read qualification.
+    /// This is a snapshot of the current setup and transport epoch. It sends no commands and
+    /// takes no command channel. A batch checks the qualification again once it holds the channel.
+    @MainActor
+    public func isManufacturer29BitQualified(on link: OBDVehicleLink) -> Bool {
+        guard connectionState == .connectedToVehicle, let connection = manufacturerDataConnection,
+              connection.link == link, qualifiedOEM29BitSession(on: connection) != nil else { return false }
+        return vehicleLink == link
+    }
+
+    private func qualifiedOEM29BitSession(on connection: ManufacturerDataConnection) -> OEM29BitSession? {
+        guard let session = OEM29BitSession(connection),
+              qualifyOEM29Bit(session)?.session == session else { return nil }
+        return session
+    }
+
     /// Whether the adapter with this Bluetooth peripheral id is unresolved **right now**: a
     /// manufacturer batch left its addressing unverified and no verified recovery (reset,
     /// re-initialization, functional probe) has completed on it since. The transport refuses
@@ -65,18 +110,11 @@ extension OBDService {
 
         guard connectionState == .connectedToVehicle,
               let connection = manufacturerDataConnection else { return notStarted(.notConnected) }
-        switch connection.obdProtocol {
-        case .protocol6, .protocol8:
-            break
-        default:
-            return notStarted(.unsupportedProtocol)
-        }
+        let target = batch.module.target
+        guard target.supportsProtocol(connection.obdProtocol) else { return notStarted(.unsupportedProtocol) }
         // The batch was validated when it was built; check again at the point of sending.
         do {
-            try OEMRequestPolicy.validate(
-                target: batch.module.target,
-                requests: batch.commands.map(\.request)
-            )
+            try OEMRequestPolicy.validate(target: target, commands: batch.commands)
         } catch let violation as OEMPolicyViolation {
             return notStarted(.policy(violation))
         } catch {
@@ -87,9 +125,24 @@ extension OBDService {
         let executor = OEMBatchExecutor(batch: batch)
         do {
             return try await connection.transport.withExclusiveCommandChannel(deadline: deadline) { channel in
-                await executor.run(on: channel, deadline: deadline, admission: admission, isLinkCurrent: {
-                    self.vehicleLink == connection.link
-                })
+                let verifiedProtocol: PROTOCOL?
+                if target.is29Bit {
+                    try connection.authorization.check()
+                    guard self.vehicleLink == connection.link else { return notStarted(.linkLost) }
+                    guard let session = self.qualifiedOEM29BitSession(on: connection) else {
+                        return notStarted(.unsupportedTransport)
+                    }
+                    channel.requireWholePrompts()
+                    verifiedProtocol = session.obdProtocol
+                } else {
+                    verifiedProtocol = nil
+                }
+                return await executor.run(
+                    on: channel, deadline: deadline, admission: admission,
+                    isLinkCurrent: { self.vehicleLink == connection.link },
+                    requiredProtocol: verifiedProtocol,
+                    authorization: target.is29Bit ? connection.authorization : nil
+                )
             }
         } catch OEMTransportError.unsupportedTransport {
             return notStarted(.unsupportedTransport)

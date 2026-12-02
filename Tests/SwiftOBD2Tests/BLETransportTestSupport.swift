@@ -115,6 +115,7 @@ final class ExchangeOEMChannel: OEMCommandChannel {
     let wire: FakeAdapterWire
     let peripheral: UUID
     private(set) var markedUnresolved = false
+    private var wholePrompts = false
 
     init(exchange: BLECommandExchange, wire: FakeAdapterWire, peripheral: UUID = UUID()) {
         self.exchange = exchange
@@ -123,9 +124,17 @@ final class ExchangeOEMChannel: OEMCommandChannel {
     }
 
     func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
-        try await exchange.send(command, retries: 1, responseTimeout: 0, deadline: deadline, policy: .redacted) {
+        try await exchange.send(
+            command, retries: 1, responseTimeout: 0, deadline: deadline,
+            policy: .redacted, requiresWholePrompt: wholePrompts
+        ) {
             wire.target(peripheral)
         }
+    }
+
+    func send(_ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization) async throws -> [String] {
+        try authorization.check()
+        return try await send(command, deadline: deadline)
     }
 
     func listen(deadline: TimeInterval) async throws -> [String] {
@@ -140,7 +149,12 @@ final class ExchangeOEMChannel: OEMCommandChannel {
         exchange.processor.markStreamDirty()
     }
 
-    func markAddressingUnresolved() {
+    func requireWholePrompts() {
+        wholePrompts = true
+    }
+
+    func markAddressingUnresolved(requiringStrictRecovery: Bool) {
         markedUnresolved = true
+        exchange.gate.markUnresolved(peripheral, requiringStrictRecovery: requiringStrictRecovery)
     }
 }

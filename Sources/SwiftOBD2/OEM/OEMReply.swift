@@ -4,7 +4,7 @@
 //
 //  Judges the raw lines of one manufacturer read against the request that produced them.
 //
-//  The adapter runs with headers on and spaces off, so each frame line is the responder's 3-hex
+//  The adapter runs with headers on and spaces off, so each frame line is the responder's 3- or 8-hex
 //  CAN id, then (BMW only) one extended-address byte that must be F1, then the ISO-TP PCI and
 //  data: `7E80562028D0CE2`, `618F10562DA2E0303`. Reassembly is strict, ported from the app's
 //  `OBDCANReply`: a frame that is out of sequence, too long, or not hex spoils the reply, because
@@ -26,15 +26,16 @@ enum OEMReply {
     }
 
     static func assess(lines: [String], target: OEMTarget, command: OEMCatalogCommand) -> Assessment {
-        let reply = reassemble(lines: lines, target: target, request: command.request)
-        let outcome = decode(reply, command: command)
-        guard case .service21 = command.request, case .malformed = outcome else {
+        let strict = target.is29Bit || command.request.serviceID == 0x21
+        let reply = reassemble(lines: lines, target: target, request: command.request, strict: strict)
+        let outcome = decode(reply, command: command, strict: strict)
+        guard strict, case .malformed = outcome else {
             return Assessment(outcome: outcome, requiresResynchronization: false)
         }
         return Assessment(outcome: outcome, requiresResynchronization: reply.mayHaveMoreData)
     }
 
-    private static func decode(_ reply: Reassembly, command: OEMCatalogCommand) -> OEMReadOutcome {
+    private static func decode(_ reply: Reassembly, command: OEMCatalogCommand, strict: Bool) -> OEMReadOutcome {
         let request = command.request
         let message: [UInt8]
         switch reply {
@@ -53,9 +54,9 @@ enum OEMReply {
             guard let first = remaining.first else {
                 return .responsePendingOnly
             }
-            // Service 21 admits one terminal message, after any matching pendings. An extra
-            // message, including a pending after the terminal, makes the whole reply ambiguous.
-            if case .service21 = request, remaining.count != 1 {
+            // Strict routes admit one terminal message after any matching pendings. An
+            // extra message, including a pending after the terminal, makes it ambiguous.
+            if strict, remaining.count != 1 {
                 return .malformed(.corruptedFrame)
             }
             message = first
@@ -113,9 +114,12 @@ enum OEMReply {
         }
     }
 
-    /// Service 21 requires a single physical responder throughout the read. Service 22
-    /// filters other CAN IDs and decodes the expected responder's frames.
-    private static func reassemble(lines: [String], target: OEMTarget, request: OEMReadRequest) -> Reassembly {
+    /// The strict routes require a single physical responder throughout the read. Existing
+    /// 11-bit service 22 routes filter out other CAN IDs as before.
+    private static func reassemble(
+        lines: [String], target: OEMTarget, request: OEMReadRequest, strict: Bool
+    ) -> Reassembly {
+        if target.is29Bit { return reassemble29Bit(lines: lines, target: target, request: request) }
         let responder = String(format: "%03X", target.responseID)
         let echo = OEMRequestPolicy.wireRequest(for: request)
         var state = Reassembler(extendedAddress: target.replyExtendedAddress)
@@ -132,7 +136,7 @@ enum OEMReply {
                 heardResponder = true
                 state.consume(String(line.dropFirst(responder.count)))
             } else if line.count > responder.count, line.allSatisfy(\.isHexDigit) {
-                if case .service21 = request, line == echo { continue }
+                if strict, line == echo { continue }
                 heardOthers = true
             }
             // Anything else is adapter status text (`NO DATA`, `SEARCHING...`, `STOPPED`, `?`).
@@ -142,8 +146,43 @@ enum OEMReply {
         guard heardResponder else { return heardOthers ? .otherRespondersOnly : .nothing }
         // Check the entire exchange, including frames after a complete message. A mixed
         // exchange cannot establish that all responses are complete, so restore needs proof.
-        if case .service21 = request, heardOthers { return .corrupted }
+        if strict, heardOthers { return .corrupted }
         return state.result
+    }
+
+    /// The full ID and its position matter, including when another frame is interleaved
+    /// or follows a complete ISO-TP message. A status interleaved with frames is ambiguous.
+    private static func reassemble29Bit(lines: [String], target: OEMTarget, request: OEMReadRequest) -> Reassembly {
+        let responder = String(format: "%08X", target.responseID)
+        let echo = OEMRequestPolicy.wireRequest(for: request)
+        var state = Reassembler(extendedAddress: nil)
+        var heardResponder = false
+        var heardOthers = false
+        var noData = false
+        for (index, line) in normalizedPromptLines(lines).enumerated() {
+            if index == 0, line == echo { continue }
+            if line == "NODATA", !noData {
+                noData = true
+            } else if line.hasPrefix(responder) {
+                heardResponder = true
+                state.consume(String(line.dropFirst(8)))
+            } else if line.count >= 8, isASCIIHex(line) {
+                heardOthers = true
+            } else {
+                return .corrupted
+            }
+        }
+        if noData, heardResponder || heardOthers { return .corrupted }
+        guard heardResponder else { return heardOthers ? .otherRespondersOnly : .nothing }
+        return heardOthers ? .corrupted : state.result
+    }
+
+    private static func normalizedPromptLines(_ lines: [String]) -> [String] {
+        lines.map { $0.filter { $0 != " " && $0 != "\t" }.uppercased() }.filter { !$0.isEmpty }
+    }
+
+    private static func isASCIIHex(_ line: String) -> Bool {
+        line.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     /// Strict ISO-TP reassembly for one responder.
@@ -278,6 +317,77 @@ enum OEMReply {
     /// addressing; a shorter frame (`7E8024100`) is not an answer to `0100` and proves nothing.
     static func isPositiveSupportedPIDsAnswer(_ lines: [String]) -> Bool {
         isPositiveSupportedPIDsAnswer(lines, shapes: [.can11Bit])
+    }
+
+    /// Strict functional proof for 29-bit CAN. Every frame in this prompt must be a complete
+    /// 41 00 single frame to tester F1, and each ECU may answer once. Multiple distinct
+    /// valid responders are expected on some vehicles.
+    static func isVerified29BitSupportedPIDsAnswer(_ lines: [String]) -> Bool {
+        isVerifiedSupportedPIDsAnswer(lines, protocol: .protocol7, allowsInitializationStatus: false)
+    }
+
+    /// Checks every line against the freshly established protocol. A good frame cannot
+    /// validate a prompt that also contains a duplicate, partial reply or another bus format.
+    static func isVerifiedSupportedPIDsAnswer(
+        _ lines: [String], protocol: PROTOCOL, allowsInitializationStatus: Bool = true
+    ) -> Bool {
+        guard let shape = OEMAddressingGate.admittedShapes(`protocol`).first else { return false }
+        var responders = Set<Substring>()
+        for (index, line) in normalizedPromptLines(lines).enumerated() {
+            if index == 0, allowsInitializationStatus {
+                if line == "SEARCHING..." { continue }
+                if [.protocol3, .protocol4, .protocol5].contains(`protocol`),
+                   line == "BUSINIT:...OK" || line == "BUSINIT:OK" { continue }
+            }
+            guard isASCIIHex(line), isPositiveSupportedPIDsLine(line, shape: shape) else { return false }
+            let responder: Substring
+            switch shape {
+            case .can11Bit:
+                responder = line.prefix(3)
+            case .can29Bit:
+                responder = line.prefix(8).suffix(2)
+                guard isECUSource(responder) else { return false }
+            case .legacy:
+                responder = line.prefix(6).suffix(2)
+                guard isECUSource(responder), isValidLegacySupportedPIDsFrame(line, protocol: `protocol`) else {
+                    return false
+                }
+            }
+            guard responders.insert(responder).inserted else { return false }
+        }
+        return !responders.isEmpty
+    }
+
+    private static func isECUSource(_ source: Substring) -> Bool {
+        source != "F1" && source != "FE" && source != "FF"
+    }
+
+    private static func isValidLegacySupportedPIDsFrame(_ line: String, protocol: PROTOCOL) -> Bool {
+        guard let frame = bytes(line), let checksum = frame.last else { return false }
+        switch `protocol` {
+        case .protocol1:
+            return line.hasPrefix("416B") && checksum == j1850CRC(frame.dropLast())
+        case .protocol2:
+            return line.hasPrefix("486B") && checksum == j1850CRC(frame.dropLast())
+        case .protocol3:
+            return line.hasPrefix("486B") && checksum == frame.dropLast().reduce(0, &+)
+        case .protocol4, .protocol5:
+            // Physical response to F1, with the six data bytes encoded in the format byte.
+            return line.hasPrefix("86F1") && checksum == frame.dropLast().reduce(0, &+)
+        default:
+            return false
+        }
+    }
+
+    private static func j1850CRC(_ bytes: ArraySlice<UInt8>) -> UInt8 {
+        var crc: UInt8 = 0xFF
+        for byte in bytes {
+            crc ^= byte
+            for _ in 0..<8 {
+                crc = (crc << 1) ^ (crc & 0x80 == 0 ? 0 : 0x1D)
+            }
+        }
+        return crc ^ 0xFF
     }
 
     /// Whether any line is a complete positive `0100` answer in one of `shapes`.

@@ -13,12 +13,13 @@ import XCTest
 final class OEMRequestPolicyTests: XCTestCase {
     // MARK: Targets
 
-    func testOnlyTheFourTargetsAreAllowed() throws {
+    func testOnlyTheFiveTargetsAreAllowed() throws {
         XCTAssertEqual(OEMRequestPolicy.allowedTargets, [
             .standard11Bit(request: 0x7E0, response: 0x7E8),
             .standard11Bit(request: 0x7E1, response: 0x7E9),
             .bmwExtended(address: 0x12),
             .bmwExtended(address: 0x18),
+            .standard29Bit(request: 0x18DA10F1, response: 0x18DAF110),
         ])
         for target in OEMRequestPolicy.allowedTargets {
             XCTAssertNoThrow(try OEMRequestPolicy.validate(target: target, dataIdentifiers: [0x028D]))
@@ -44,6 +45,11 @@ final class OEMRequestPolicyTests: XCTestCase {
             .bmwExtended(address: 0x00),
             .bmwExtended(address: 0xF1),
             .bmwExtended(address: 0xFF),
+            .standard29Bit(request: 0x18DB33F1, response: 0x18DAF110), // functional
+            .standard29Bit(request: 0x18DA10F1, response: 0x18DAF111), // wrong source
+            .standard29Bit(request: 0x18DA10F1, response: 0x18DAF210), // wrong tester
+            .standard29Bit(request: 0x18DAF110, response: 0x18DA10F1), // reversed
+            .standard29Bit(request: 0x7E0, response: 0x7E8), // wrong width
         ]
         for target in denied {
             XCTAssertThrowsError(try OEMRequestPolicy.validate(target: target, dataIdentifiers: [0x028D]), "\(target)") {
@@ -174,7 +180,7 @@ final class OEMRequestPolicyTests: XCTestCase {
         XCTAssertEqual(Self.allowedVocabulary.count, 14)
     }
 
-    func testExecutorSendsOnlyTheAllowedVocabulary() async throws {
+    func test11BitExecutorSendsOnlyTheAllowedVocabulary() async throws {
         let patterns = try Self.allowedVocabulary.map { try NSRegularExpression(pattern: $0) }
         func matching(_ command: String) -> [Int] {
             patterns.indices.filter {
@@ -182,7 +188,7 @@ final class OEMRequestPolicyTests: XCTestCase {
             }
         }
 
-        // One batch per allowed target, built from the synthetic catalog plus synthetic targets.
+        // One batch per 11-bit target. The 29-bit vocabulary is asserted by OEM29BitTests.
         let vw = OEMTestCatalog.vehicle("test-vw")
         let bmw = OEMTestCatalog.vehicle("test-bmw")
         let batches = [
@@ -191,7 +197,7 @@ final class OEMRequestPolicyTests: XCTestCase {
             try OEMReadBatch(vehicle: bmw, commands: bmw.commands(inModule: "engine")),
             try OEMReadBatch(vehicle: bmw, commands: bmw.commands(inModule: "transmission")),
         ]
-        XCTAssertEqual(Set(batches.map(\.module.target)), OEMRequestPolicy.allowedTargets)
+        XCTAssertEqual(Set(batches.map(\.module.target)), OEMRequestPolicy.allowedTargets.filter { !$0.is29Bit })
 
         let allReads = ["22028D", "221002", "221010", "222000", "22704E", "224001", "22DA2E", "22DA23"]
         let firstReads = ["22028D", "22704E", "224001", "22DA2E"]

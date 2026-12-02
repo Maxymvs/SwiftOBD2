@@ -68,26 +68,38 @@ public struct OEMCatalogModule: Sendable, Equatable {
     public let target: OEMTarget
 }
 
-/// How a module is addressed on an 11-bit CAN bus.
+/// How a module is addressed on a classic CAN bus.
 public enum OEMTarget: Hashable, Sendable {
     /// Physical 11-bit addressing: requests on `request`, replies on `response` (e.g. 7E0 → 7E8).
     case standard11Bit(request: UInt16, response: UInt16)
+    /// Normal fixed 29-bit physical addressing, with no extra address byte in the data.
+    case standard29Bit(request: UInt32, response: UInt32)
     /// BMW ISO-TP extended addressing: requests on 6F1 with the module address as the first data
     /// byte; replies on `0x600 | address` with F1 as the first data byte.
     case bmwExtended(address: UInt8)
 
     /// The CAN id the module answers on.
-    var responseID: UInt16 {
+    var responseID: UInt32 {
         switch self {
-        case let .standard11Bit(_, response): return response
-        case let .bmwExtended(address): return 0x600 | UInt16(address)
+        case let .standard11Bit(_, response): return UInt32(response)
+        case let .standard29Bit(_, response): return response
+        case let .bmwExtended(address): return 0x600 | UInt32(address)
         }
+    }
+
+    var is29Bit: Bool {
+        if case .standard29Bit = self { return true }
+        return false
+    }
+
+    func supportsProtocol(_ value: PROTOCOL?) -> Bool {
+        is29Bit ? (value == .protocol7 || value == .protocol9) : (value == .protocol6 || value == .protocol8)
     }
 
     /// The extended-address byte every reply frame starts with, when the target uses one.
     var replyExtendedAddress: UInt8? {
         switch self {
-        case .standard11Bit: return nil
+        case .standard11Bit, .standard29Bit: return nil
         case .bmwExtended: return OEMTarget.bmwTesterAddress
         }
     }
@@ -149,7 +161,8 @@ public struct OEMCatalogCommand: Sendable, Equatable {
     /// Upstream's `fcm1`: the reply may need explicit flow control.
     public let usesFlowControl: Bool
     public let evidence: OEMEvidence
-    /// Payload byte counts after the service and identifier echo. Empty means unknown for service 22.
+    /// Payload byte counts after the service and identifier echo. Legacy 11-bit service 22
+    /// definitions may leave this empty when the exact length is unknown.
     public let replyLengths: [Int]
     public let signals: [OEMCatalogSignal]
 }

@@ -151,6 +151,21 @@ enum OEMCatalogLoader {
                 throw OEMCatalogError.malformed("\(fields.context): 11-bit ids")
             }
             return .standard11Bit(request: UInt16(request), response: UInt16(response))
+        case "standard29Bit":
+            try fields.allowOnly(["kind", "request", "response"])
+            let request = try fields.requiredString("request")
+            let response = try fields.requiredString("response")
+            guard request == request.uppercased(), response == response.uppercased(),
+                  let requestID = hex(request, digits: 8), let responseID = hex(response, digits: 8),
+                  requestID <= 0x1FFF_FFFF, responseID <= 0x1FFF_FFFF
+            else {
+                throw OEMCatalogError.malformed("\(fields.context): 29-bit ids")
+            }
+            let target = OEMTarget.standard29Bit(request: UInt32(requestID), response: UInt32(responseID))
+            guard target == OEMRequestPolicy.honda29Bit else {
+                throw OEMCatalogError.malformed("\(fields.context): unsupported 29-bit address pair")
+            }
+            return target
         case "bmwExtended":
             try fields.allowOnly(["kind", "address", "request", "response"])
             guard let address = hex(try fields.requiredString("address"), digits: 2) else {
@@ -214,6 +229,9 @@ enum OEMCatalogLoader {
         } else {
             throw Rejected(reason: .invalidField("fcm1"))
         }
+        if module.target.is29Bit, usesFlowControl {
+            throw Rejected(reason: .invalidField("fcm1"))
+        }
         guard let evidence = OEMEvidence(rawValue: try fields.rejectingString("evidence")) else {
             throw Rejected(reason: .invalidField("evidence"))
         }
@@ -232,6 +250,10 @@ enum OEMCatalogLoader {
             guard !replyLengths.isEmpty, replyLengths.allSatisfy({ (1...4093).contains($0) }) else {
                 throw Rejected(reason: .invalidField("replyLengths"))
             }
+        }
+
+        if module.target.is29Bit, !OEMRequestPolicy.has29BitReplyEvidence(replyLengths) {
+            throw Rejected(reason: .invalidField("replyLengths"))
         }
 
         guard let signalEntries = object["signals"] as? [Any] else { throw Rejected(reason: .noSignals) }

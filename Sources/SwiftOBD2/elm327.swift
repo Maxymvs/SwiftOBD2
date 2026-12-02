@@ -151,6 +151,9 @@ class ELM327 {
     func setupVehicle(preferredProtocol: PROTOCOL?) async throws -> OBDInfo {
         //        var obdProtocol: PROTOCOL?
         let detectedProtocol = try await detectProtocol(preferredProtocol: preferredProtocol)
+        guard !comm.requiresStrictAddressingRecovery else {
+            throw OEMAddressingGateError.addressingUnresolved
+        }
 
         //        guard let obdProtocol = detectedProtocol else {
         //            throw SetupError.noProtocolFound
@@ -197,6 +200,11 @@ class ELM327 {
 
         if let protocolToTest = preferredProtocol {
             logger.info("Attempting preferred protocol: \(protocolToTest.description)")
+            if comm.requiresStrictAddressingRecovery {
+                // The caller's hint is not adapter evidence. Acknowledge the actual selection
+                // so the first functional probe can finish recovery, just as in the manual sweep.
+                _ = try await okResponse(protocolToTest.cmd)
+            }
             if await testProtocol(protocolToTest) {
                 return protocolToTest
             } else {
@@ -226,7 +234,16 @@ class ELM327 {
 
         let obdProtocolNumber = try await sendCommand("ATDPN")
 
-        guard let obdProtocol = PROTOCOL(rawValue: String(obdProtocolNumber[0].dropFirst())) else {
+        let obdProtocol: PROTOCOL?
+        if comm.requiresStrictAddressingRecovery {
+            let answer = BLECommandExchange.answerLines(to: "ATDPN", from: obdProtocolNumber)
+            obdProtocol = OEMAddressingGate.reportedProtocol(answer) ?? nil
+        } else {
+            // Keep the normal detection convention used by some clones and the demo adapter
+            // (e.g. "06"). Only the strict recovery path treats ATDPN as proof.
+            obdProtocol = obdProtocolNumber.first.flatMap { PROTOCOL(rawValue: String($0.dropFirst())) }
+        }
+        guard let obdProtocol else {
             throw ELM327Error.invalidResponse(message: "Invalid protocol number (\(OBDReplyLogText.summary(obdProtocolNumber)))")
         }
 

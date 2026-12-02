@@ -93,6 +93,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     ///
     public init(connectionType: ConnectionType = .bluetooth) {
         self.connectionType = connectionType
+        self.qualifyOEM29Bit = OEM29BitQualification.measured
 #if targetEnvironment(simulator)
         elm327 = ELM327(comm: MOCKComm())
 #else
@@ -111,8 +112,13 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     }
 
     /// Test seam: a service over a given transport.
-    init(comm: CommProtocol, connectionType: ConnectionType) {
+    init(
+        comm: CommProtocol,
+        connectionType: ConnectionType,
+        qualifyOEM29Bit: @escaping OEM29BitQualifier = OEM29BitQualification.measured
+    ) {
         self.connectionType = connectionType
+        self.qualifyOEM29Bit = qualifyOEM29Bit
         elm327 = ELM327(comm: comm)
         elm327.obdDelegate = self
         bindCompatibilityReporting()
@@ -939,11 +945,27 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     }
 
     /// The link, protocol and transport captured together for a manufacturer batch.
-    var manufacturerDataConnection: (link: OBDVehicleLink, obdProtocol: PROTOCOL?, transport: CommProtocol)? {
+    struct ManufacturerDataConnection {
+        let link: OBDVehicleLink
+        let obdProtocol: PROTOCOL?
+        let adapterConnection: OBDAdapterConnectionSnapshot
+        let transport: CommProtocol
+        let authorization: OBDWriteAuthorization
+    }
+
+    var manufacturerDataConnection: ManufacturerDataConnection? {
         let adapter = elm327
         guard let entry = vehicleLinkRecord.currentEntry(adapter: adapter) else { return nil }
-        return (entry.link, entry.obdProtocol, adapter.commManager)
+        return ManufacturerDataConnection(
+            link: entry.link,
+            obdProtocol: entry.obdProtocol,
+            adapterConnection: entry.connection,
+            transport: adapter.commManager,
+            authorization: vehicleLinkRecord.authorization(for: entry.link, adapter: adapter)
+        )
     }
+
+    let qualifyOEM29Bit: OEM29BitQualifier
 
     private func bindCompatibilityReporting() {
         compatibilityReportCancellable?.cancel()

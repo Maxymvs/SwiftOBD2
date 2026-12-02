@@ -31,6 +31,8 @@ protocol CommProtocol {
     /// every resynchronization probe has an earlier send still unanswered. Commands fail unsent
     /// until a reconnect. See `OBDStreamError.reconnectRequired`.
     var requiresReconnect: Bool { get }
+    /// Whether a failed 29-bit OEM restore still requires reset and functional proof.
+    var requiresStrictAddressingRecovery: Bool { get }
     /// A single-attempt command whose silence is not a channel failure (optional adapter
     /// identity queries). Transports that publish compatibility state must not mark the
     /// connection failed when it times out.
@@ -155,6 +157,8 @@ extension CommProtocol {
     var adapterConnection: OBDAdapterConnectionSnapshot { .none }
 
     var requiresReconnect: Bool { false }
+
+    var requiresStrictAddressingRecovery: Bool { false }
 
     var isWireRedactionHeld: Bool { false }
     func startPeripheralScanning() {}

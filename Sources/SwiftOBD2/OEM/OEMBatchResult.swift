@@ -28,9 +28,9 @@ public enum OEMAdapterState: Sendable, Equatable {
 
 public enum OEMBatchFailure: Sendable, Equatable {
     case notConnected
-    /// The session isn't 11-bit CAN (protocols 6 and 8).
+    /// The selected protocol doesn't match the target's CAN width.
     case unsupportedProtocol
-    /// The transport can't hold its command channel for a whole batch (WiFi, demo).
+    /// The transport cannot hold the required lease or the 29-bit session lacks qualification.
     case unsupportedTransport
     case policy(OEMPolicyViolation)
     /// The adapter answered `?` to a configuration command.

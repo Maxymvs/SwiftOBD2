@@ -38,6 +38,8 @@ protocol OEMCommandChannel {
     /// in sync. On a dirty stream it resynchronizes first, inside `deadline`, and when that
     /// fails the command is not written and the call throws `OBDStreamError.unsynchronized`.
     func send(_ command: String, deadline: TimeInterval) async throws -> [String]
+    /// Sends a setup/read only while its published vehicle link still authorizes the write.
+    func send(_ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization) async throws -> [String]
     /// Waits for one more prompt-terminated answer **without writing anything**, after a
     /// "response pending". An answer already buffered is delivered; a bare prompt is not one.
     func listen(deadline: TimeInterval) async throws -> [String]
@@ -53,7 +55,9 @@ protocol OEMCommandChannel {
     /// Records that the adapter's addressing couldn't be restored, so the transport refuses
     /// vehicle requests until a verified recovery. Called before the channel is released, so
     /// nothing can slip in first.
-    func markAddressingUnresolved()
+    func markAddressingUnresolved(requiringStrictRecovery: Bool)
+    /// Refuses a prompt from which the transport had to remove any stale frames.
+    func requireWholePrompts()
 }
 
 /// Monotonic seconds. Injected so tests control every deadline.
@@ -89,8 +93,7 @@ struct OEMBatchExecutor {
     static let synchronizationWindow: TimeInterval = 1.0
 
     /// Restore's own end-to-end limit, outside the batch budget: every restore command's
-    /// attempts, two proofs of the stream, and the verification. 3.8 s for 11-bit targets,
-    /// 6.2 s for BMW.
+    /// attempts, two proofs of the stream, and the verification.
     static func restoreBudget(for target: OEMTarget) -> TimeInterval {
         let commands = Double(OEMAdapterCommand.restore(for: target).count * restoreAttempts) * restoreCommandTimeout
         return commands + 2 * synchronizationWindow + verificationTimeout
@@ -112,7 +115,9 @@ struct OEMBatchExecutor {
         on channel: OEMCommandChannel,
         deadline: TimeInterval? = nil,
         admission: OEMBatchAdmission? = nil,
-        isLinkCurrent: () -> Bool = { true }
+        isLinkCurrent: () -> Bool = { true },
+        requiredProtocol: PROTOCOL? = nil,
+        authorization: OBDWriteAuthorization? = nil
     ) async -> OEMBatchResult {
         let start = clock.now()
         let deadline = deadline ?? (start + batch.budget)
@@ -135,6 +140,13 @@ struct OEMBatchExecutor {
         func admitted() async -> Bool {
             guard let admission else { return true }
             return await MainActor.run(body: admission)
+        }
+
+        func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+            if let authorization {
+                return try await channel.send(command, deadline: deadline, authorization: authorization)
+            }
+            return try await channel.send(command, deadline: deadline)
         }
 
         // The first check that runs with the adapter held: whatever changed while this batch
@@ -162,6 +174,26 @@ struct OEMBatchExecutor {
             }
         }
 
+        // The published protocol describes setup. The adapter must still positively report
+        // that exact protocol, under this same lease, before any addressing changes.
+        if let requiredProtocol, failure == nil, outcomes.allSatisfy({ $0 == nil }) {
+            do {
+                let lines = try await send(
+                    OEMAddressingGate.describeProtocolNumber,
+                    deadline: Swift.min(clock.now() + Self.setupCommandTimeout, deadline)
+                )
+                if OEMAddressingGate.reportedProtocol(lines) != .some(requiredProtocol) {
+                    stop(.unsupportedProtocol, skipping: .batchNotStarted)
+                }
+            } catch {
+                switch Self.classify(error) {
+                case .cancelled: stop(.cancelled, skipping: .cancelled)
+                case .linkLost: stop(.linkLost, skipping: .linkLost)
+                case .timeout, .noData, .unsynchronized: stop(.unsupportedProtocol, skipping: .batchNotStarted)
+                }
+            }
+        }
+
         // Configuration, unless something above already decided the reads' outcomes.
         if failure == nil, outcomes.allSatisfy({ $0 == nil }) {
             for command in OEMAdapterCommand.setup(for: target) {
@@ -181,10 +213,10 @@ struct OEMBatchExecutor {
                 }
                 configurationAttempted = true
                 do {
-                    let lines = try await channel.send(
+                    let lines = try await send(
                         command, deadline: Swift.min(now + Self.setupCommandTimeout, deadline)
                     )
-                    if Self.isOK(lines) { continue }
+                    if Self.isOK(lines, strict: target.is29Bit) { continue }
                     stop(Self.isQuestionMark(lines) ? .configurationRejected(command: command) : .configurationFailed,
                          skipping: .configurationFailed)
                 } catch {
@@ -217,6 +249,10 @@ struct OEMBatchExecutor {
                     stop(.admissionRevoked, skipping: .admissionRevoked)
                     break
                 }
+                guard !target.is29Bit || isLinkCurrent() else {
+                    stop(.linkLost, skipping: .linkLost)
+                    break
+                }
                 let now = clock.now()
                 guard deadline - now >= Self.minimumReadWindow else {
                     stop(nil, skipping: .budgetExhausted)
@@ -225,7 +261,7 @@ struct OEMBatchExecutor {
 
                 var lines: [String]
                 do {
-                    lines = try await channel.send(
+                    lines = try await send(
                         OEMRequestPolicy.wireRequest(for: command.request),
                         deadline: Swift.min(now + Self.readTimeout, deadline)
                     )
@@ -268,6 +304,10 @@ struct OEMBatchExecutor {
                             // written only after the stream is proven again.
                             outcomes[index] = .responsePendingOnly
                             channel.requireResynchronization()
+                            if target.is29Bit {
+                                stop(nil, skipping: .streamOutOfSync)
+                                break reads
+                            }
                             continue reads
                         case .timeout, .unsynchronized:
                             // The module may still answer after we stop listening.
@@ -283,6 +323,13 @@ struct OEMBatchExecutor {
                         }
                         break reads
                     }
+                }
+                guard !target.is29Bit || isLinkCurrent() else {
+                    if reply.requiresResynchronization || reply.outcome == .responsePendingOnly {
+                        channel.requireResynchronization()
+                    }
+                    stop(.linkLost, skipping: .linkLost)
+                    break reads
                 }
                 outcomes[index] = reply.outcome
                 if reply.requiresResynchronization {
@@ -315,7 +362,7 @@ struct OEMBatchExecutor {
             }
         }
         if adapterState == .unresolved {
-            channel.markAddressingUnresolved()
+            channel.markAddressingUnresolved(requiringStrictRecovery: target.is29Bit)
         }
 
         let reads = zip(batch.commands, outcomes).map { command, outcome in
@@ -365,7 +412,7 @@ struct OEMBatchExecutor {
                 guard now < deadline else { break }
                 do {
                     let lines = try await channel.send(command, deadline: Swift.min(now + restoreCommandTimeout, deadline))
-                    if isOK(lines) {
+                    if isOK(lines, strict: target.is29Bit) {
                         acknowledged = true
                         break
                     }
@@ -399,7 +446,10 @@ struct OEMBatchExecutor {
             let lines = try await channel.send(
                 OEMAdapterCommand.verificationRequest, deadline: Swift.min(now + verificationTimeout, deadline)
             )
-            return RestoreOutcome(verified: OEMReply.isPositiveSupportedPIDsAnswer(lines), lostLink: false)
+            let verified = target.is29Bit
+                ? OEMReply.isVerified29BitSupportedPIDsAnswer(lines)
+                : OEMReply.isPositiveSupportedPIDsAnswer(lines)
+            return RestoreOutcome(verified: verified, lostLink: false)
         } catch {
             return RestoreOutcome(verified: false, lostLink: classify(error) == .linkLost)
         }
@@ -433,8 +483,8 @@ struct OEMBatchExecutor {
 
     // MARK: Answers and errors
 
-    static func isOK(_ lines: [String]) -> Bool {
-        !lines.isEmpty && lines.allSatisfy { normalized($0) == "OK" }
+    static func isOK(_ lines: [String], strict: Bool = false) -> Bool {
+        !lines.isEmpty && (!strict || lines.count == 1) && lines.allSatisfy { normalized($0) == "OK" }
     }
 
     static func isQuestionMark(_ lines: [String]) -> Bool {

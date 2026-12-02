@@ -1,0 +1,343 @@
+{
+  "attribution": "OBDb contributors (https://github.com/OBDb). Each recorded case identifies its upstream repository, commit, and fixture.",
+  "cases": [
+    {
+      "expected": {
+        "RDX_KNOCK_CTRL": 0.14118,
+        "RDX_VTC_DUTY": 0
+      },
+      "fixture": "tests/test_cases/2020/commands/DA10.10.222662.yaml",
+      "fixtureSHA256": "fc14634872122fb076e3a013de8d9e1b82ca913ca29a8786bf1954579fb70995",
+      "modelYear": 2020,
+      "originalCaseNumber": 1,
+      "replayKind": "exact original fixture frames",
+      "replyDataBytes": 54,
+      "repository": "Acura-RDX",
+      "response": [
+        "18DAF11010396226622B0033",
+        "18DAF11021717FFF00000000",
+        "18DAF11022120013BE000000",
+        "18DAF1102300000000000000",
+        "18DAF1102401010000002800",
+        "18DAF110255E0000000000AA",
+        "18DAF11026005354029B01A6",
+        "18DAF110271F00007605AA4B",
+        "18DAF1102800005555555555"
+      ],
+      "signals": [
+        {
+          "fmt": {
+            "bix": 80,
+            "div": 255,
+            "len": 8,
+            "max": 2,
+            "mul": 2,
+            "unit": "scalar"
+          },
+          "id": "RDX_KNOCK_CTRL",
+          "name": "Knock control",
+          "path": "ECU"
+        },
+        {
+          "fmt": {
+            "bix": 224,
+            "div": 255,
+            "len": 8,
+            "max": 100,
+            "mul": 100,
+            "unit": "percent"
+          },
+          "id": "RDX_VTC_DUTY",
+          "name": "Variable valve timing duty",
+          "path": "Engine"
+        }
+      ],
+      "sourceCommit": "12a9242a301008768c169f096725821b36de90cf",
+      "wireReplyHeader": "18DAF110",
+      "wireRequest": "222662",
+      "wireRequestHeader": "18DA10F1"
+    },
+    {
+      "expected": {
+        "RIDGELINE_ACTIVE_CYL": 3
+      },
+      "fixture": "tests/test_cases/2022/commands/DA10.10.222615.yaml",
+      "fixtureSHA256": "e2ccf45cf9fed24930f5e399f83c0e24c97b9084d7ba0fefcdb54a3b4d03e472",
+      "modelYear": 2022,
+      "originalCaseNumber": 1,
+      "replayKind": "exact original fixture frames",
+      "replyDataBytes": 54,
+      "repository": "Honda-Ridgeline",
+      "response": [
+        "18DAF1101039622615000000",
+        "18DAF1102100000800000000",
+        "18DAF1102200000000000000",
+        "18DAF1102300000000000000",
+        "18DAF1102400000000000000",
+        "18DAF1102500000000000000",
+        "18DAF1102600000000000000",
+        "18DAF1102700000000000300",
+        "18DAF1102800005555555555"
+      ],
+      "signals": [
+        {
+          "fmt": {
+            "bix": 400,
+            "len": 8,
+            "max": 6,
+            "unit": "scalar"
+          },
+          "id": "RIDGELINE_ACTIVE_CYL",
+          "name": "Active cylinders",
+          "path": "Engine"
+        }
+      ],
+      "sourceCommit": "d1b9b546f1b66ad2f89e4c9be60465fb685d9375",
+      "wireReplyHeader": "18DAF110",
+      "wireRequest": "222615",
+      "wireRequestHeader": "18DA10F1"
+    },
+    {
+      "expected": {
+        "RIDGELINE_ACTIVE_CYL": 6
+      },
+      "fixture": "tests/test_cases/2022/commands/DA10.10.222615.yaml",
+      "fixtureSHA256": "e2ccf45cf9fed24930f5e399f83c0e24c97b9084d7ba0fefcdb54a3b4d03e472",
+      "modelYear": 2022,
+      "originalCaseNumber": 2,
+      "replayKind": "exact original fixture frames",
+      "replyDataBytes": 54,
+      "repository": "Honda-Ridgeline",
+      "response": [
+        "18DAF1101039622615000000",
+        "18DAF1102100000800000000",
+        "18DAF1102200000000000000",
+        "18DAF1102300000000000000",
+        "18DAF1102400000000000000",
+        "18DAF1102500000000000000",
+        "18DAF1102600000000000000",
+        "18DAF1102700000000000600",
+        "18DAF1102800005555555555"
+      ],
+      "signals": [
+        {
+          "fmt": {
+            "bix": 400,
+            "len": 8,
+            "max": 6,
+            "unit": "scalar"
+          },
+          "id": "RIDGELINE_ACTIVE_CYL",
+          "name": "Active cylinders",
+          "path": "Engine"
+        }
+      ],
+      "sourceCommit": "d1b9b546f1b66ad2f89e4c9be60465fb685d9375",
+      "wireReplyHeader": "18DAF110",
+      "wireRequest": "222615",
+      "wireRequestHeader": "18DA10F1"
+    },
+    {
+      "expected": {
+        "RIDGELINE_AIRGAS_RATIO": 12.5213
+      },
+      "fixture": "tests/test_cases/2022/commands/DA10.10.222611.yaml",
+      "fixtureSHA256": "817ffe50d87c628e2de810507ff5c4d520d3816522274d9707393fe63d15e138",
+      "modelYear": 2022,
+      "originalCaseNumber": 1,
+      "replayKind": "exact original fixture frames",
+      "replyDataBytes": 54,
+      "repository": "Honda-Ridgeline",
+      "response": [
+        "18DAF1101039622611000FFF",
+        "18DAF11021FFFC007F6D6D07",
+        "18DAF110228A856B33022C00",
+        "18DAF11023487F6D6D078A85",
+        "18DAF110247507022C00487F",
+        "18DAF11025BB69388C847507",
+        "18DAF11026022C00493C3C00",
+        "18DAF1102700000000000000",
+        "18DAF1102800005555555555"
+      ],
+      "signals": [
+        {
+          "fmt": {
+            "bix": 64,
+            "div": 65535,
+            "len": 16,
+            "max": 29.4,
+            "mul": 29.4,
+            "unit": "scalar"
+          },
+          "id": "RIDGELINE_AIRGAS_RATIO",
+          "name": "Air/gas ratio",
+          "path": "Engine"
+        }
+      ],
+      "sourceCommit": "d1b9b546f1b66ad2f89e4c9be60465fb685d9375",
+      "wireReplyHeader": "18DAF110",
+      "wireRequest": "222611",
+      "wireRequestHeader": "18DA10F1"
+    },
+    {
+      "expected": {
+        "RDX_ODO": 50872,
+        "RDX_RUNTM": 247
+      },
+      "fixture": "tests/test_cases/2020/commands/DA10.10.222660.yaml",
+      "fixtureSHA256": "f6c287ae438fa5aa8ea6638fb4e2f44b8d412f5bf6d8f5bf918b2924d65de1f6",
+      "modelYear": 2020,
+      "modification": "Zeroed unselected signal data bits and padding. Headers, each PCI, echo, declared length and selected field bits retained.",
+      "originalCaseNumber": 1,
+      "replayKind": "modified payload projection",
+      "replyDataBytes": 54,
+      "repository": "Acura-RDX",
+      "response": [
+        "18DAF1101039622660000000",
+        "18DAF1102100000000000000",
+        "18DAF1102200000000000000",
+        "18DAF1102300000000000000",
+        "18DAF1102400000000000000",
+        "18DAF1102500000000000000",
+        "18DAF11026000000000000C6",
+        "18DAF11027B800F700000000",
+        "18DAF1102800000000000000"
+      ],
+      "signals": [
+        {
+          "fmt": {
+            "bix": 344,
+            "len": 24,
+            "max": 16777215,
+            "nullmin": 0,
+            "unit": "kilometers"
+          },
+          "id": "RDX_ODO",
+          "name": "Odometer",
+          "path": "Trips"
+        },
+        {
+          "fmt": {
+            "bix": 368,
+            "len": 16,
+            "max": 65535,
+            "unit": "seconds"
+          },
+          "id": "RDX_RUNTM",
+          "name": "Time since engine start",
+          "path": "Clocks"
+        }
+      ],
+      "sourceCommit": "12a9242a301008768c169f096725821b36de90cf",
+      "wireReplyHeader": "18DAF110",
+      "wireRequest": "222660",
+      "wireRequestHeader": "18DA10F1"
+    },
+    {
+      "expected": {
+        "RDX_MISFIRE_1": 0,
+        "RDX_MISFIRE_2": 0,
+        "RDX_MISFIRE_3": 0,
+        "RDX_MISFIRE_4": 1
+      },
+      "fixture": "tests/test_cases/2020/commands/DA10.10.222663.yaml",
+      "fixtureSHA256": "4dc7bf5f4ae1c02fa42e652572ac1b43c796a8d2f7431cdd87d918381c97896d",
+      "modelYear": 2020,
+      "modification": "Zeroed unselected signal data bits and padding. Headers, each PCI, echo, declared length and selected field bits retained.",
+      "originalCaseNumber": 9,
+      "replayKind": "modified payload projection",
+      "replyDataBytes": 54,
+      "repository": "Acura-RDX",
+      "response": [
+        "18DAF1101039622663000000",
+        "18DAF1102100000000000000",
+        "18DAF1102200000000000000",
+        "18DAF1102300000000000000",
+        "18DAF1102400000000000000",
+        "18DAF1102500000000000000",
+        "18DAF1102600000001000000",
+        "18DAF1102700000000000000",
+        "18DAF1102800000000000000"
+      ],
+      "signals": [
+        {
+          "fmt": {
+            "bix": 272,
+            "len": 16,
+            "max": 65535,
+            "unit": "scalar"
+          },
+          "id": "RDX_MISFIRE_1",
+          "name": "Misfire count, cylinder 1",
+          "path": "ECU"
+        },
+        {
+          "fmt": {
+            "bix": 288,
+            "len": 16,
+            "max": 65535,
+            "unit": "scalar"
+          },
+          "id": "RDX_MISFIRE_2",
+          "name": "Misfire count, cylinder 2",
+          "path": "ECU"
+        },
+        {
+          "fmt": {
+            "bix": 304,
+            "len": 16,
+            "max": 65535,
+            "unit": "scalar"
+          },
+          "id": "RDX_MISFIRE_3",
+          "name": "Misfire count, cylinder 3",
+          "path": "ECU"
+        },
+        {
+          "fmt": {
+            "bix": 320,
+            "len": 16,
+            "max": 65535,
+            "unit": "scalar"
+          },
+          "id": "RDX_MISFIRE_4",
+          "name": "Misfire count, cylinder 4",
+          "path": "ECU"
+        }
+      ],
+      "sourceCommit": "12a9242a301008768c169f096725821b36de90cf",
+      "wireReplyHeader": "18DAF110",
+      "wireRequest": "222663",
+      "wireRequestHeader": "18DA10F1"
+    }
+  ],
+  "changes": "Selected exact frames and modified payload projections are labeled individually. Includes only the signal definitions exercised in the replay.",
+  "license": "CC BY-SA 4.0",
+  "licenseURL": "https://creativecommons.org/licenses/by-sa/4.0/",
+  "singleFrameControls": {
+    "controls": [
+      {
+        "fixture": "tests/test_cases/2018/commands/DA10.10.222601.yaml",
+        "fixtureSHA256": "21bf81e55b56e5898e17a42e31b362cb4b03c9744c484018f4f431b0269902dc",
+        "kind": "modified shape of opaque upstream read; all data and padding zeroed",
+        "replyDataBytes": 3,
+        "request": "222601",
+        "response": [
+          "18DAF11006622601000000"
+        ],
+        "sourceCommit": "edb174e226231f2e6d4534c51588688f93c4cd64"
+      },
+      {
+        "kind": "synthetic parser-only single, padded classic CAN",
+        "replyDataBytes": 1,
+        "request": "222601",
+        "response": [
+          "18DAF1100462260101555555"
+        ]
+      }
+    ],
+    "scope": "Transport parser tests only. Neither command is proposed for catalog use.",
+    "wireReplyHeader": "18DAF110",
+    "wireRequestHeader": "18DA10F1"
+  }
+}

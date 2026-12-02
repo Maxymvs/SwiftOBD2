@@ -22,10 +22,14 @@ public enum OEMRequestPolicy {
         .standard11Bit(request: 0x7E1, response: 0x7E9),
     ]
 
-    /// Service 22 also supports the BMW DME (0x12) and EGS (0x18).
+    /// Normal fixed physical engine addressing for the Honda and Acura catalog.
+    static let honda29Bit = OEMTarget.standard29Bit(request: 0x18DA10F1, response: 0x18DAF110)
+
+    /// Service 22 adds the supported BMW and 29-bit engine targets.
     public static let allowedTargets: Set<OEMTarget> = allowedService21Targets.union([
         .bmwExtended(address: 0x12),
         .bmwExtended(address: 0x18),
+        honda29Bit,
     ])
 
     /// Identifiers never read through this path. F190 is the VIN, which is personal data and is
@@ -55,6 +59,21 @@ public enum OEMRequestPolicy {
         }
     }
 
+    static func has29BitReplyEvidence(_ lengths: [Int]) -> Bool {
+        // Classic ISO-TP's 12-bit length includes the three-byte positive service/DID echo.
+        !lengths.isEmpty && lengths.allSatisfy { (1...4092).contains($0) }
+    }
+
+    static func validate(target: OEMTarget, commands: [OEMCatalogCommand]) throws {
+        try validate(target: target, requests: commands.map(\.request))
+        if target.is29Bit {
+            guard commands.allSatisfy({ !$0.usesFlowControl }) else { throw OEMPolicyViolation.unsupportedFlowControl }
+            guard commands.allSatisfy({ has29BitReplyEvidence($0.replyLengths) }) else {
+                throw OEMPolicyViolation.missingReplyLengthEvidence
+            }
+        }
+    }
+
     /// The wire form of one read. This and the `0100` verification constant are the only places
     /// the OEM path produces a vehicle request.
     static func wireRequest(for request: OEMReadRequest) -> String {
@@ -74,6 +93,8 @@ public enum OEMPolicyViolation: Error, Equatable, Sendable {
     case commandNotInVehicle
     case targetNotAllowed
     case identifierDenied(UInt16)
+    case unsupportedFlowControl
+    case missingReplyLengthEvidence
 }
 
 /// Up to four reads from one module of one catalog vehicle, validated against the allowlist.
@@ -102,7 +123,7 @@ public struct OEMReadBatch: Sendable {
         else {
             throw OEMPolicyViolation.commandNotInVehicle
         }
-        try OEMRequestPolicy.validate(target: module.target, requests: commands.map(\.request))
+        try OEMRequestPolicy.validate(target: module.target, commands: commands)
 
         self.vehicleID = vehicle.id
         self.module = module
