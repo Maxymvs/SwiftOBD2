@@ -104,11 +104,25 @@ enum OEMCatalogLoader {
             }
         }
 
+        let make = try vehicleFields.requiredString("make")
+        let model = try vehicleFields.requiredString("model")
+        let modelYear = try vehicleFields.requiredInt("modelYear")
+        if modules.contains(where: { $0.target == .qualifiedBMWExtended }) {
+            guard modules.count == 1, modules.first?.id == "engine",
+                  id == "bmw-m2-2024", make == "BMW", model == "M2", modelYear == 2024,
+                  source.repository == "OBDb/BMW-M2",
+                  source.commit.range(of: #"\A[0-9a-f]{40}\z"#, options: .regularExpression) != nil,
+                  source.url == "https://github.com/\(source.repository)/tree/\(source.commit)",
+                  source.signalset == "signalsets/v3/default.json",
+                  source.support == "tests/test_cases/2024/command_support.yaml" else {
+                throw OEMCatalogError.malformed("vehicle \(id): unsupported qualified BMW profile")
+            }
+        }
         return OEMCatalogVehicle(
             id: id,
-            make: try vehicleFields.requiredString("make"),
-            model: try vehicleFields.requiredString("model"),
-            modelYear: try vehicleFields.requiredInt("modelYear"),
+            make: make,
+            model: model,
+            modelYear: modelYear,
             source: source,
             modules: modules,
             commands: commands
@@ -180,6 +194,14 @@ enum OEMCatalogLoader {
                 throw OEMCatalogError.malformed("\(fields.context): BMW ids don't match the address")
             }
             return target
+        case "qualifiedBMWExtended":
+            try fields.allowOnly(["kind", "address", "request", "response"])
+            guard try fields.requiredString("address") == "12",
+                  try fields.requiredString("request") == "6F1",
+                  try fields.requiredString("response") == "612" else {
+                throw OEMCatalogError.malformed("\(fields.context): unsupported qualified BMW address pair")
+            }
+            return .qualifiedBMWExtended
         default:
             throw OEMCatalogError.malformed("\(fields.context): unknown target kind")
         }
@@ -265,7 +287,7 @@ enum OEMCatalogLoader {
             signals.append(signal)
         }
 
-        return OEMCatalogCommand(
+        let command = OEMCatalogCommand(
             id: id,
             moduleID: moduleID,
             request: request,
@@ -275,6 +297,20 @@ enum OEMCatalogLoader {
             replyLengths: replyLengths,
             signals: signals
         )
+        if module.target == .qualifiedBMWExtended {
+            do {
+                try OEMRequestPolicy.validateBMWEngineRead(command)
+            } catch OEMPolicyViolation.unsupportedFlowControl {
+                throw Rejected(reason: .invalidField("fcm1"))
+            } catch OEMPolicyViolation.missingReplyLengthEvidence {
+                throw Rejected(reason: .invalidField("replyLengths"))
+            } catch OEMPolicyViolation.targetNotAllowed {
+                throw Rejected(reason: .deniedDataIdentifier)
+            } catch {
+                throw Rejected(reason: .invalidField("command"))
+            }
+        }
+        return command
     }
 
     private static func request(_ fields: OEMJSONObject) throws -> OEMReadRequest {

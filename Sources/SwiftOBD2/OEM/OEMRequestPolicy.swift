@@ -30,6 +30,7 @@ public enum OEMRequestPolicy {
         .bmwExtended(address: 0x12),
         .bmwExtended(address: 0x18),
         honda29Bit,
+        .qualifiedBMWExtended,
     ])
 
     /// Identifiers never read through this path. F190 is the VIN, which is personal data and is
@@ -50,12 +51,48 @@ public enum OEMRequestPolicy {
         for case let .service22(did) in requests where deniedDataIdentifiers.contains(did) {
             throw OEMPolicyViolation.identifierDenied(did)
         }
+        if target == .qualifiedBMWExtended {
+            for case let .service22(did) in requests where bmwEngineReads[did] == nil {
+                throw OEMPolicyViolation.identifierDenied(did)
+            }
+        }
     }
 
     static func allowsTarget(_ target: OEMTarget, for request: OEMReadRequest) -> Bool {
         switch request {
         case .service21: return allowedService21Targets.contains(target)
         case .service22: return allowedTargets.contains(target)
+        }
+    }
+
+    // Exact MY2024 M2 engine evidence. Keep only the one selected numeric field per reply.
+    private struct BMWEngineRead {
+        let signalID: String
+        let byteCount: Int
+        let bitOffset: Int
+    }
+
+    private static let bmwEngineReads: [UInt16: BMWEngineRead] = [
+        0x4300: .init(signalID: "M2_ET", byteCount: 2, bitOffset: 0),
+        0x4AB1: .init(signalID: "M2_VSS2", byteCount: 2, bitOffset: 0),
+        0x4C5B: .init(signalID: "M2_EGT_CALC", byteCount: 56, bitOffset: 16),
+        0x57C3: .init(signalID: "M2_OIL_TEMP_ALT", byteCount: 2, bitOffset: 0),
+        0x586F: .init(signalID: "M2_EOP", byteCount: 2, bitOffset: 0),
+    ]
+
+    static func validateBMWEngineRead(_ command: OEMCatalogCommand) throws {
+        guard case let .service22(did) = command.request, let read = bmwEngineReads[did] else {
+            throw OEMPolicyViolation.targetNotAllowed
+        }
+        guard command.usesFlowControl else { throw OEMPolicyViolation.unsupportedFlowControl }
+        guard command.replyLengths == [read.byteCount] else { throw OEMPolicyViolation.missingReplyLengthEvidence }
+        let sourceID = "6F1.612.22" + command.request.identifierHex + "|e=12,fc=1" + (did == 0x4300 ? ",f=2019-" : "")
+        guard command.id == sourceID, command.evidence == .catalog, command.moduleID == "engine",
+              command.signals.count == 1,
+              let signal = command.signals.first, signal.id == read.signalID,
+              signal.format.bitOffset == read.bitOffset, signal.format.bitLength == 16,
+              !signal.format.isLittleEndian, !signal.format.isSigned, signal.format.enumeration == nil else {
+            throw OEMPolicyViolation.commandNotInVehicle
         }
     }
 
@@ -70,6 +107,10 @@ public enum OEMRequestPolicy {
             guard commands.allSatisfy({ !$0.usesFlowControl }) else { throw OEMPolicyViolation.unsupportedFlowControl }
             guard commands.allSatisfy({ has29BitReplyEvidence($0.replyLengths) }) else {
                 throw OEMPolicyViolation.missingReplyLengthEvidence
+            }
+        } else if target == .qualifiedBMWExtended {
+            for command in commands {
+                try validateBMWEngineRead(command)
             }
         }
     }

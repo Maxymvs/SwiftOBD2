@@ -18,31 +18,33 @@ enum OEMTransportError: Error, Equatable {
 
 /// Positive qualification binds the actual vehicle link, adapter and connection epoch, and
 /// exact selected protocol. It cannot be applied after disconnect or to another setup.
-struct OEM29BitSession: Equatable, Sendable {
+struct OEMQualifiedSession: Equatable, Sendable {
+    let target: OEMTarget
     let vehicleLinkID: UUID
     let adapterConnection: OBDAdapterConnectionSnapshot
     let obdProtocol: PROTOCOL
 
-    init?(_ connection: OBDService.ManufacturerDataConnection) {
+    init?(_ connection: OBDService.ManufacturerDataConnection, target: OEMTarget) {
         let stamp = connection.adapterConnection
         guard let peripheralID = stamp.peripheralID, connection.link.adapterID == peripheralID,
               stamp.epoch != nil, let obdProtocol = connection.obdProtocol,
-              obdProtocol == .protocol7 || obdProtocol == .protocol9 else { return nil }
+              target.requiresQualification, target.supportsProtocol(obdProtocol) else { return nil }
+        self.target = target
         self.vehicleLinkID = connection.link.id
         self.adapterConnection = stamp
         self.obdProtocol = obdProtocol
     }
 }
 
-typealias OEM29BitQualifier = @Sendable (OEM29BitSession) -> OEM29BitQualification?
+typealias OEMSessionQualifier = @Sendable (OEMQualifiedSession) -> OEMSessionQualification?
 
-struct OEM29BitQualification: Sendable {
-    let session: OEM29BitSession
+struct OEMSessionQualification: Sendable {
+    let session: OEMQualifiedSession
 
     /// The live rule is deliberately empty until a measured adapter/firmware record is
     /// available. Identity banners and generic 29-bit OBD operation are insufficient.
     /// Tests can inject a positive record through the internal service initializer.
-    static let measured: OEM29BitQualifier = { _ in nil }
+    static let measured: OEMSessionQualifier = { _ in nil }
 }
 
 extension OBDService {
@@ -51,14 +53,28 @@ extension OBDService {
     /// takes no command channel. A batch checks the qualification again once it holds the channel.
     @MainActor
     public func isManufacturer29BitQualified(on link: OBDVehicleLink) -> Bool {
+        isManufacturerQualified(for: OEMRequestPolicy.honda29Bit, on: link)
+    }
+
+    /// Whether this exact current link has a measured BMW extended Service 22 qualification.
+    /// This preflight sends no commands. The batch repeats it under the exclusive channel.
+    @MainActor
+    public func isManufacturerBMWExtendedQualified(on link: OBDVehicleLink) -> Bool {
+        isManufacturerQualified(for: .qualifiedBMWExtended, on: link)
+    }
+
+    @MainActor
+    private func isManufacturerQualified(for target: OEMTarget, on link: OBDVehicleLink) -> Bool {
         guard connectionState == .connectedToVehicle, let connection = manufacturerDataConnection,
-              connection.link == link, qualifiedOEM29BitSession(on: connection) != nil else { return false }
+              connection.link == link, qualifiedSession(for: target, on: connection) != nil else { return false }
         return vehicleLink == link
     }
 
-    private func qualifiedOEM29BitSession(on connection: ManufacturerDataConnection) -> OEM29BitSession? {
-        guard let session = OEM29BitSession(connection),
-              qualifyOEM29Bit(session)?.session == session else { return nil }
+    private func qualifiedSession(for target: OEMTarget, on connection: ManufacturerDataConnection) -> OEMQualifiedSession? {
+        guard let session = OEMQualifiedSession(connection, target: target),
+              let peripheralID = session.adapterConnection.peripheralID,
+              !OEMAddressingGate.shared.isUnresolved(peripheralID),
+              qualifyOEMSession(session)?.session == session else { return nil }
         return session
     }
 
@@ -87,6 +103,7 @@ extension OBDService {
     /// - Parameter admission: Asked once the adapter is held and again before every read. Return
     ///   `false` when the caller no longer owns this work (its request ended, the link or the car
     ///   changed, the module is no longer served); the batch then stops and restores.
+    ///   A qualified BMW batch also checks before returning readings.
     public func readManufacturerData(
         _ batch: OEMReadBatch,
         admission: OEMBatchAdmission? = nil
@@ -126,10 +143,10 @@ extension OBDService {
         do {
             return try await connection.transport.withExclusiveCommandChannel(deadline: deadline) { channel in
                 let verifiedProtocol: PROTOCOL?
-                if target.is29Bit {
+                if target.requiresQualification {
                     try connection.authorization.check()
                     guard self.vehicleLink == connection.link else { return notStarted(.linkLost) }
-                    guard let session = self.qualifiedOEM29BitSession(on: connection) else {
+                    guard let session = self.qualifiedSession(for: target, on: connection) else {
                         return notStarted(.unsupportedTransport)
                     }
                     channel.requireWholePrompts()
@@ -141,7 +158,7 @@ extension OBDService {
                     on: channel, deadline: deadline, admission: admission,
                     isLinkCurrent: { self.vehicleLink == connection.link },
                     requiredProtocol: verifiedProtocol,
-                    authorization: target.is29Bit ? connection.authorization : nil
+                    authorization: target.requiresQualification ? connection.authorization : nil
                 )
             }
         } catch OEMTransportError.unsupportedTransport {

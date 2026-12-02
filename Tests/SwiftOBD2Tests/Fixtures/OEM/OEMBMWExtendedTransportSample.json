@@ -1,0 +1,257 @@
+{
+  "catalog": {
+    "attribution": "OBDb contributors (https://github.com/OBDb)",
+    "changes": "Exact-model-year engine definitions for transport tests. Includes the selected numeric signals only.",
+    "formatVersion": 1,
+    "license": "CC BY-SA 4.0",
+    "licenseURL": "https://creativecommons.org/licenses/by-sa/4.0/",
+    "vehicles": [
+      {
+        "commands": [
+          {
+            "did": "4300",
+            "evidence": "catalog",
+            "fcm1": true,
+            "freq": 1,
+            "id": "6F1.612.224300|e=12,fc=1,f=2019-",
+            "module": "engine",
+            "replyLengths": [
+              2
+            ],
+            "signals": [
+              {
+                "fmt": {
+                  "add": -273.15,
+                  "div": 10,
+                  "len": 16,
+                  "max": 6280,
+                  "min": -273.15,
+                  "unit": "celsius"
+                },
+                "id": "M2_ET",
+                "name": "Engine temperature",
+                "path": "Engine",
+                "suggestedMetric": "engineCoolantTemperature"
+              }
+            ]
+          },
+          {
+            "did": "4AB1",
+            "evidence": "catalog",
+            "fcm1": true,
+            "freq": 0.25,
+            "id": "6F1.612.224AB1|e=12,fc=1",
+            "module": "engine",
+            "replyLengths": [
+              2
+            ],
+            "signals": [
+              {
+                "description": "High resolution vehicle speed.",
+                "fmt": {
+                  "div": 100,
+                  "len": 16,
+                  "max": 255,
+                  "unit": "kilometersPerHour"
+                },
+                "id": "M2_VSS2",
+                "name": "Vehicle speed",
+                "path": "Movement",
+                "suggestedMetric": "speed"
+              }
+            ]
+          },
+          {
+            "did": "4C5B",
+            "evidence": "catalog",
+            "fcm1": true,
+            "freq": 1,
+            "id": "6F1.612.224C5B|e=12,fc=1",
+            "module": "engine",
+            "replyLengths": [
+              56
+            ],
+            "signals": [
+              {
+                "fmt": {
+                  "bix": 16,
+                  "div": 10,
+                  "len": 16,
+                  "max": 1200,
+                  "unit": "celsius"
+                },
+                "id": "M2_EGT_CALC",
+                "name": "Exhaust gas calculated temperature",
+                "path": "Engine"
+              }
+            ]
+          },
+          {
+            "did": "57C3",
+            "evidence": "catalog",
+            "fcm1": true,
+            "freq": 1,
+            "id": "6F1.612.2257C3|e=12,fc=1",
+            "module": "engine",
+            "replyLengths": [
+              2
+            ],
+            "signals": [
+              {
+                "fmt": {
+                  "div": 10,
+                  "len": 16,
+                  "max": 200,
+                  "unit": "celsius"
+                },
+                "id": "M2_OIL_TEMP_ALT",
+                "name": "Engine oil temperature, alternate",
+                "path": "Engine",
+                "suggestedMetric": "engineOilTemperature"
+              }
+            ]
+          },
+          {
+            "did": "586F",
+            "evidence": "catalog",
+            "fcm1": true,
+            "freq": 30,
+            "id": "6F1.612.22586F|e=12,fc=1",
+            "module": "engine",
+            "replyLengths": [
+              2
+            ],
+            "signals": [
+              {
+                "fmt": {
+                  "div": 1000,
+                  "len": 16,
+                  "max": 65.535,
+                  "unit": "bars"
+                },
+                "id": "M2_EOP",
+                "name": "Engine oil pressure",
+                "path": "Movement"
+              }
+            ]
+          }
+        ],
+        "id": "bmw-m2-2024",
+        "make": "BMW",
+        "model": "M2",
+        "modelYear": 2024,
+        "modules": [
+          {
+            "id": "engine",
+            "name": "Engine",
+            "servedByDefault": true,
+            "target": {
+              "address": "12",
+              "kind": "qualifiedBMWExtended",
+              "request": "6F1",
+              "response": "612"
+            }
+          }
+        ],
+        "source": {
+          "commit": "cdfc01f7267033cbb6707f7f4e1f3ae033aca46e",
+          "repository": "OBDb/BMW-M2",
+          "signalset": "signalsets/v3/default.json",
+          "support": "tests/test_cases/2024/command_support.yaml",
+          "url": "https://github.com/OBDb/BMW-M2/tree/cdfc01f7267033cbb6707f7f4e1f3ae033aca46e"
+        }
+      }
+    ]
+  },
+  "goldens": [
+    {
+      "caseOrdinal": 1,
+      "command": "6F1.612.224300|e=12,fc=1,f=2019-",
+      "expected": {
+        "M2_ET": 28.75
+      },
+      "modelYear": 2024,
+      "replayKind": "original",
+      "repository": "OBDb/BMW-M2",
+      "response": [
+        "612F1056243000BCB"
+      ],
+      "sourceCommit": "cdfc01f7267033cbb6707f7f4e1f3ae033aca46e",
+      "sourceGitBlob": "beec93baaf3a5c26491049f578cfa6f8a19dd5d3",
+      "sourcePath": "tests/test_cases/2024/commands/6F1.612.224300|e=12,fc=1,f=2019-.yaml"
+    },
+    {
+      "caseOrdinal": 2,
+      "command": "6F1.612.224AB1|e=12,fc=1",
+      "expected": {
+        "M2_VSS2": 10.2
+      },
+      "modelYear": 2024,
+      "replayKind": "original",
+      "repository": "OBDb/BMW-M2",
+      "response": [
+        "612F105624AB103FC"
+      ],
+      "sourceCommit": "cdfc01f7267033cbb6707f7f4e1f3ae033aca46e",
+      "sourceGitBlob": "b15c37f6265743600caf444028881133600dec41",
+      "sourcePath": "tests/test_cases/2024/commands/6F1.612.224AB1|e=12,fc=1.yaml"
+    },
+    {
+      "caseOrdinal": 1,
+      "command": "6F1.612.2257C3|e=12,fc=1",
+      "expected": {
+        "M2_OIL_TEMP_ALT": 72.5
+      },
+      "modelYear": 2024,
+      "replayKind": "original",
+      "repository": "OBDb/BMW-M2",
+      "response": [
+        "612F1056257C302D5"
+      ],
+      "sourceCommit": "cdfc01f7267033cbb6707f7f4e1f3ae033aca46e",
+      "sourceGitBlob": "ad88e9afcc3cf868fd0a6aa48bb3eef159998bae",
+      "sourcePath": "tests/test_cases/2024/commands/6F1.612.2257C3|e=12,fc=1.yaml"
+    },
+    {
+      "caseOrdinal": 1,
+      "command": "6F1.612.22586F|e=12,fc=1",
+      "expected": {
+        "M2_EOP": 1
+      },
+      "modelYear": 2024,
+      "replayKind": "original",
+      "repository": "OBDb/BMW-M2",
+      "response": [
+        "612F10562586F03E8"
+      ],
+      "sourceCommit": "cdfc01f7267033cbb6707f7f4e1f3ae033aca46e",
+      "sourceGitBlob": "a774294f3d4763c4b1dceaadac8daeba155ad82a",
+      "sourcePath": "tests/test_cases/2024/commands/6F1.612.22586F|e=12,fc=1.yaml"
+    },
+    {
+      "caseOrdinal": 1,
+      "command": "6F1.612.224C5B|e=12,fc=1",
+      "expected": {
+        "M2_EGT_CALC": 203
+      },
+      "modelYear": 2024,
+      "replayKind": "projection",
+      "repository": "OBDb/BMW-M2",
+      "response": [
+        "612F1103B624C5B0000",
+        "612F12107EE00000000",
+        "612F122000000000000",
+        "612F123000000000000",
+        "612F124000000000000",
+        "612F125000000000000",
+        "612F126000000000000",
+        "612F127000000000000",
+        "612F128000000000000",
+        "612F129000000000000"
+      ],
+      "sourceCommit": "cdfc01f7267033cbb6707f7f4e1f3ae033aca46e",
+      "sourceGitBlob": "005fc8c4c86406d796386fa165e72799fc30ff3d",
+      "sourcePath": "tests/test_cases/2024/commands/6F1.612.224C5B|e=12,fc=1.yaml"
+    }
+  ]
+}

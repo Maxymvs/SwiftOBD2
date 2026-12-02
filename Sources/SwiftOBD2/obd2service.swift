@@ -93,7 +93,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     ///
     public init(connectionType: ConnectionType = .bluetooth) {
         self.connectionType = connectionType
-        self.qualifyOEM29Bit = OEM29BitQualification.measured
+        self.qualifyOEMSession = OEMSessionQualification.measured
 #if targetEnvironment(simulator)
         elm327 = ELM327(comm: MOCKComm())
 #else
@@ -115,10 +115,10 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     init(
         comm: CommProtocol,
         connectionType: ConnectionType,
-        qualifyOEM29Bit: @escaping OEM29BitQualifier = OEM29BitQualification.measured
+        qualifyOEMSession: @escaping OEMSessionQualifier = OEMSessionQualification.measured
     ) {
         self.connectionType = connectionType
-        self.qualifyOEM29Bit = qualifyOEM29Bit
+        self.qualifyOEMSession = qualifyOEMSession
         elm327 = ELM327(comm: comm)
         elm327.obdDelegate = self
         bindCompatibilityReporting()
@@ -965,7 +965,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         )
     }
 
-    let qualifyOEM29Bit: OEM29BitQualifier
+    let qualifyOEMSession: OEMSessionQualifier
 
     private func bindCompatibilityReporting() {
         compatibilityReportCancellable?.cancel()

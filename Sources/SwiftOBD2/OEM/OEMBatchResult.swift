@@ -30,7 +30,7 @@ public enum OEMBatchFailure: Sendable, Equatable {
     case notConnected
     /// The selected protocol doesn't match the target's CAN width.
     case unsupportedProtocol
-    /// The transport cannot hold the required lease or the 29-bit session lacks qualification.
+    /// The transport cannot hold the required lease or the current session lacks the route's qualification.
     case unsupportedTransport
     case policy(OEMPolicyViolation)
     /// The adapter answered `?` to a configuration command.
@@ -44,7 +44,7 @@ public enum OEMBatchFailure: Sendable, Equatable {
     case adapterUnresolved
     /// The batch's deadline passed before the adapter was free, so nothing was sent.
     case deadlineExpired
-    /// The caller's admission check said no once the adapter was held, or between reads.
+    /// The caller's admission check said no under the adapter lease.
     case admissionRevoked
 }
 
@@ -65,6 +65,8 @@ public enum OEMReadOutcome: Sendable, Equatable {
     /// Frames arrived, but none from the module that was asked.
     case wrongResponder
     case malformed(OEMMalformedReply)
+    /// The read did not produce an attributable result. On a qualified BMW batch, it can
+    /// also indicate that a result was discarded after cancellation or ownership changed.
     case notAttempted(OEMSkipReason)
 }
 
@@ -91,7 +93,7 @@ public enum OEMSkipReason: Sendable, Equatable {
     /// More data from an earlier command could arrive and be mistaken for this read's answer.
     /// This read was never sent.
     case streamOutOfSync
-    /// The caller's admission check said no before this read was sent.
+    /// The caller's admission check said no for this read or before its result could be returned.
     case admissionRevoked
     /// The batch never started (not connected, wrong protocol or transport, policy, or an
     /// unresolved adapter); `OEMBatchResult.failure` says which.

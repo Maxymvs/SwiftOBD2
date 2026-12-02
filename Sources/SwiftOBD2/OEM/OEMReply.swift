@@ -26,13 +26,19 @@ enum OEMReply {
     }
 
     static func assess(lines: [String], target: OEMTarget, command: OEMCatalogCommand) -> Assessment {
-        let strict = target.is29Bit || command.request.serviceID == 0x21
+        let strict = target.requiresQualification || command.request.serviceID == 0x21
         let reply = reassemble(lines: lines, target: target, request: command.request, strict: strict)
         let outcome = decode(reply, command: command, strict: strict)
-        guard strict, case .malformed = outcome else {
-            return Assessment(outcome: outcome, requiresResynchronization: false)
+        let requiresResynchronization: Bool
+        switch outcome {
+        case .malformed where strict:
+            requiresResynchronization = target == .qualifiedBMWExtended || reply.mayHaveMoreData
+        case .wrongResponder where target == .qualifiedBMWExtended:
+            requiresResynchronization = true
+        default:
+            requiresResynchronization = false
         }
-        return Assessment(outcome: outcome, requiresResynchronization: reply.mayHaveMoreData)
+        return Assessment(outcome: outcome, requiresResynchronization: requiresResynchronization)
     }
 
     private static func decode(_ reply: Reassembly, command: OEMCatalogCommand, strict: Bool) -> OEMReadOutcome {
@@ -119,7 +125,9 @@ enum OEMReply {
     private static func reassemble(
         lines: [String], target: OEMTarget, request: OEMReadRequest, strict: Bool
     ) -> Reassembly {
-        if target.is29Bit { return reassemble29Bit(lines: lines, target: target, request: request) }
+        if target.requiresQualification {
+            return reassembleExactResponder(lines: lines, target: target, request: request)
+        }
         let responder = String(format: "%03X", target.responseID)
         let echo = OEMRequestPolicy.wireRequest(for: request)
         var state = Reassembler(extendedAddress: target.replyExtendedAddress)
@@ -152,10 +160,16 @@ enum OEMReply {
 
     /// The full ID and its position matter, including when another frame is interleaved
     /// or follows a complete ISO-TP message. A status interleaved with frames is ambiguous.
-    private static func reassemble29Bit(lines: [String], target: OEMTarget, request: OEMReadRequest) -> Reassembly {
-        let responder = String(format: "%08X", target.responseID)
+    private static func reassembleExactResponder(
+        lines: [String], target: OEMTarget, request: OEMReadRequest
+    ) -> Reassembly {
+        // Validate ASCII before case folding so Unicode lookalikes cannot become valid bytes.
+        guard lines.allSatisfy({ $0.allSatisfy(\.isASCII) }) else { return .corrupted }
+        let responder = String(format: target.is29Bit ? "%08X" : "%03X", target.responseID)
         let echo = OEMRequestPolicy.wireRequest(for: request)
-        var state = Reassembler(extendedAddress: nil)
+        var state = Reassembler(
+            extendedAddress: target.replyExtendedAddress, checksVINBytes: target == .qualifiedBMWExtended
+        )
         var heardResponder = false
         var heardOthers = false
         var noData = false
@@ -165,8 +179,8 @@ enum OEMReply {
                 noData = true
             } else if line.hasPrefix(responder) {
                 heardResponder = true
-                state.consume(String(line.dropFirst(8)))
-            } else if line.count >= 8, isASCIIHex(line) {
+                state.consume(String(line.dropFirst(responder.count)))
+            } else if line.count >= responder.count, isASCIIHex(line) {
                 heardOthers = true
             } else {
                 return .corrupted
@@ -188,14 +202,24 @@ enum OEMReply {
     /// Strict ISO-TP reassembly for one responder.
     private struct Reassembler {
         let extendedAddress: UInt8?
+        let checksVINBytes: Bool
         private(set) var messages: [[UInt8]] = []
         private var payload: [UInt8] = []
         private var declared: Int?
         private var nextSequence: UInt8 = 1
         private var corrupted = false
 
-        init(extendedAddress: UInt8?) {
+        init(extendedAddress: UInt8?, checksVINBytes: Bool = false) {
             self.extendedAddress = extendedAddress
+            self.checksVINBytes = checksVINBytes
+        }
+
+        private mutating func finish(_ message: [UInt8], padding: ArraySlice<UInt8>) {
+            if checksVINBytes, OEMReply.containsPotentialVIN(message + padding) {
+                corrupted = true
+                return
+            }
+            messages.append(message)
         }
 
         /// Bytes a CAN frame spends on the extended address (BMW) before the PCI.
@@ -236,7 +260,7 @@ enum OEMReply {
                     corrupted = true
                     return
                 }
-                messages.append(Array(frame[1...length]))
+                finish(Array(frame[1...length]), padding: frame.dropFirst(length + 1))
             case 0x1:
                 // First frame: always a full frame, declaring more than a single frame can carry.
                 guard declared == nil, frame.count == 8 - addressLength else {
@@ -266,7 +290,7 @@ enum OEMReply {
                 payload += data.prefix(remaining)
                 nextSequence = (nextSequence + 1) & 0x0F
                 if payload.count >= total {
-                    messages.append(payload)
+                    finish(payload, padding: data.dropFirst(remaining))
                     payload = []
                     declared = nil
                 }
@@ -275,6 +299,22 @@ enum OEMReply {
                 corrupted = true
             }
         }
+    }
+
+    /// A complete identifier can span adjacent frames and the final frame's padding.
+    private static func containsPotentialVIN(_ bytes: [UInt8]) -> Bool {
+        var count = 0
+        for byte in bytes {
+            switch byte {
+            // ASCII digits and letters except I, O and Q, in either case.
+            case 48...57, 65...72, 74...78, 80, 82...90, 97...104, 106...110, 112, 114...122:
+                count += 1
+                if count == 17 { return true }
+            default:
+                count = 0
+            }
+        }
+        return false
     }
 
     /// Hex text to bytes; nil for odd length or a non-hex character.

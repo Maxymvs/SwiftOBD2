@@ -583,7 +583,7 @@ final class OEM29BitTests: XCTestCase {
 }
 
 /// Real exchange and processor behind ELM327, with CoreBluetooth writes and notifications scripted.
-private final class RecoveryWireComm: CommProtocol {
+final class RecoveryWireComm: CommProtocol {
     @Published var state: ConnectionState = .connectedToAdapter
     var connectionStatePublisher: Published<ConnectionState>.Publisher { $state }
     var obdDelegate: OBDServiceDelegate?

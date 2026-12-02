@@ -798,7 +798,7 @@ class OBDMessageProcessor {
                 wireLog.record(.discardedLateResponse(byteCount: length))
                 // The old answer may share a prompt with the adapter echoing the new write.
                 if !ambiguous, lines.allSatisfy({ Self.compacted($0) == request.command }) { continue }
-                // A 29-bit addressed exchange or recovery needs the whole prompt as evidence;
+                // A qualified addressed exchange or recovery needs the whole prompt as evidence;
                 // a stale frame in the same prompt cannot be discarded to make it pass.
                 ambiguous = ambiguous || strict
             }
@@ -821,7 +821,8 @@ class OBDMessageProcessor {
                     markDirtyLocked(unanswered: request.command)
                     outcome = .failure(BLEManagerError.noData)
                 }
-            } else if lines.first?.uppercased().contains("NO DATA") == true, !strict || lines.count == 1 {
+            } else if strict ? lines.count == 1 && Self.compacted(lines[0]) == "NODATA"
+                             : lines.first?.uppercased().contains("NO DATA") == true {
                 outcome = .failure(BLEManagerError.noData)
             } else {
                 outcome = .success(lines)

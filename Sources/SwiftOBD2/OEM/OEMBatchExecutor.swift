@@ -122,6 +122,7 @@ struct OEMBatchExecutor {
         let start = clock.now()
         let deadline = deadline ?? (start + batch.budget)
         let target = batch.module.target
+        let qualifiedBMW = target == .qualifiedBMWExtended
         var outcomes = [OEMReadOutcome?](repeating: nil, count: batch.commands.count)
         var failure: OEMBatchFailure?
         var configurationAttempted = false
@@ -157,6 +158,8 @@ struct OEMBatchExecutor {
             stop(.admissionRevoked, skipping: .admissionRevoked)
         } else if !isLinkCurrent() {
             stop(.linkLost, skipping: .linkLost)
+        } else if qualifiedBMW, !target.supportsProtocol(requiredProtocol) {
+            stop(.unsupportedProtocol, skipping: .batchNotStarted)
         }
 
         // The stream this batch inherits may be dirty: the ordinary command just before it may
@@ -216,8 +219,10 @@ struct OEMBatchExecutor {
                     let lines = try await send(
                         command, deadline: Swift.min(now + Self.setupCommandTimeout, deadline)
                     )
-                    if Self.isOK(lines, strict: target.is29Bit) { continue }
-                    stop(Self.isQuestionMark(lines) ? .configurationRejected(command: command) : .configurationFailed,
+                    if Self.isOK(lines, strict: target.requiresQualification) { continue }
+                    let rejected = qualifiedBMW ? Self.isExactQuestionMark(lines) : Self.isQuestionMark(lines)
+                    if qualifiedBMW, !rejected { channel.requireResynchronization() }
+                    stop(rejected ? .configurationRejected(command: command) : .configurationFailed,
                          skipping: .configurationFailed)
                 } catch {
                     switch Self.classify(error) {
@@ -249,7 +254,7 @@ struct OEMBatchExecutor {
                     stop(.admissionRevoked, skipping: .admissionRevoked)
                     break
                 }
-                guard !target.is29Bit || isLinkCurrent() else {
+                guard !target.requiresQualification || isLinkCurrent() else {
                     stop(.linkLost, skipping: .linkLost)
                     break
                 }
@@ -266,7 +271,11 @@ struct OEMBatchExecutor {
                         deadline: Swift.min(now + Self.readTimeout, deadline)
                     )
                 } catch {
-                    switch Self.classify(error) {
+                    let channelFailure = Self.classify(error)
+                    if qualifiedBMW, channelFailure != .noData {
+                        channel.requireResynchronization()
+                    }
+                    switch channelFailure {
                     case .noData:
                         outcomes[index] = .noAnswer
                         continue
@@ -304,7 +313,7 @@ struct OEMBatchExecutor {
                             // written only after the stream is proven again.
                             outcomes[index] = .responsePendingOnly
                             channel.requireResynchronization()
-                            if target.is29Bit {
+                            if target.requiresQualification {
                                 stop(nil, skipping: .streamOutOfSync)
                                 break reads
                             }
@@ -324,11 +333,16 @@ struct OEMBatchExecutor {
                         break reads
                     }
                 }
-                guard !target.is29Bit || isLinkCurrent() else {
+                guard !target.requiresQualification || isLinkCurrent() else {
                     if reply.requiresResynchronization || reply.outcome == .responsePendingOnly {
                         channel.requireResynchronization()
                     }
                     stop(.linkLost, skipping: .linkLost)
+                    break reads
+                }
+                if qualifiedBMW, Task.isCancelled {
+                    channel.requireResynchronization()
+                    stop(.cancelled, skipping: .cancelled)
                     break reads
                 }
                 outcomes[index] = reply.outcome
@@ -350,7 +364,10 @@ struct OEMBatchExecutor {
         if configurationAttempted {
             let clock = self.clock
             let restoreTask = Task {
-                await Self.restore(target: target, on: channel, clock: clock)
+                await Self.restore(
+                    target: target, on: channel, clock: clock, verifiedProtocol: requiredProtocol,
+                    verificationAuthorization: qualifiedBMW ? authorization : nil
+                )
             }
             let restore = await restoreTask.value
             if restore.lostLink {
@@ -362,9 +379,37 @@ struct OEMBatchExecutor {
             }
         }
         if adapterState == .unresolved {
-            channel.markAddressingUnresolved(requiringStrictRecovery: target.is29Bit)
+            channel.markAddressingUnresolved(requiringStrictRecovery: target.requiresQualification)
         }
-
+        if qualifiedBMW {
+            // Cleanup can outlast the caller's attribution, even when the adapter stays online.
+            // Recheck the caller before releasing any values, then check the link and cancellation
+            // after that last suspension.
+            var admissionIsCurrent = failure != .admissionRevoked
+            let hasValues = outcomes.contains { outcome in
+                if case .values = outcome { return true }
+                return false
+            }
+            if admissionIsCurrent, hasValues { admissionIsCurrent = await admitted() }
+            let discard: OEMSkipReason?
+            if !isLinkCurrent() || failure == .linkLost {
+                failure = .linkLost
+                discard = .linkLost
+            } else if Task.isCancelled || failure == .cancelled {
+                failure = .cancelled
+                discard = .cancelled
+            } else if !admissionIsCurrent {
+                failure = .admissionRevoked
+                discard = .admissionRevoked
+            } else {
+                discard = nil
+            }
+            if let discard {
+                for index in outcomes.indices {
+                    if case .values = outcomes[index] { outcomes[index] = .notAttempted(discard) }
+                }
+            }
+        }
         let reads = zip(batch.commands, outcomes).map { command, outcome in
             OEMReadResult(commandID: command.id, outcome: outcome ?? .notAttempted(.cancelled))
         }
@@ -392,7 +437,9 @@ struct OEMBatchExecutor {
     static func restore(
         target: OEMTarget,
         on channel: OEMCommandChannel,
-        clock: OEMClock = OEMSystemClock()
+        clock: OEMClock = OEMSystemClock(),
+        verifiedProtocol: PROTOCOL? = nil,
+        verificationAuthorization: OBDWriteAuthorization? = nil
     ) async -> RestoreOutcome {
         let deadline = clock.now() + restoreBudget(for: target)
 
@@ -412,9 +459,17 @@ struct OEMBatchExecutor {
                 guard now < deadline else { break }
                 do {
                     let lines = try await channel.send(command, deadline: Swift.min(now + restoreCommandTimeout, deadline))
-                    if isOK(lines, strict: target.is29Bit) {
+                    if isOK(lines, strict: target.requiresQualification) {
                         acknowledged = true
                         break
+                    }
+                    if target == .qualifiedBMWExtended, !isExactQuestionMark(lines) {
+                        channel.requireResynchronization()
+                        switch await synchronize(on: channel, clock: clock, deadline: deadline) {
+                        case .inSync: break
+                        case .unproven: return RestoreOutcome(verified: false, lostLink: false)
+                        case .lostLink: return RestoreOutcome(verified: false, lostLink: true)
+                        }
                     }
                 } catch {
                     switch classify(error) {
@@ -443,12 +498,26 @@ struct OEMBatchExecutor {
         let now = clock.now()
         guard now < deadline else { return RestoreOutcome(verified: false, lostLink: false) }
         do {
-            let lines = try await channel.send(
-                OEMAdapterCommand.verificationRequest, deadline: Swift.min(now + verificationTimeout, deadline)
-            )
-            let verified = target.is29Bit
-                ? OEMReply.isVerified29BitSupportedPIDsAnswer(lines)
-                : OEMReply.isPositiveSupportedPIDsAnswer(lines)
+            let probeDeadline = Swift.min(now + verificationTimeout, deadline)
+            let probe = OEMAdapterCommand.verificationRequest
+            let lines: [String]
+            if let verificationAuthorization {
+                lines = try await channel.send(probe, deadline: probeDeadline, authorization: verificationAuthorization)
+            } else {
+                lines = try await channel.send(probe, deadline: probeDeadline)
+            }
+            let verified: Bool
+            if let verifiedProtocol, target.requiresQualification {
+                verified = OEMReply.isVerifiedSupportedPIDsAnswer(
+                    lines, protocol: verifiedProtocol, allowsInitializationStatus: false
+                )
+            } else if target.is29Bit {
+                verified = OEMReply.isVerified29BitSupportedPIDsAnswer(lines)
+            } else if target == .qualifiedBMWExtended {
+                verified = false
+            } else {
+                verified = OEMReply.isPositiveSupportedPIDsAnswer(lines)
+            }
             return RestoreOutcome(verified: verified, lostLink: false)
         } catch {
             return RestoreOutcome(verified: false, lostLink: classify(error) == .linkLost)
@@ -485,6 +554,10 @@ struct OEMBatchExecutor {
 
     static func isOK(_ lines: [String], strict: Bool = false) -> Bool {
         !lines.isEmpty && (!strict || lines.count == 1) && lines.allSatisfy { normalized($0) == "OK" }
+    }
+
+    private static func isExactQuestionMark(_ lines: [String]) -> Bool {
+        lines.count == 1 && normalized(lines[0]) == "?"
     }
 
     static func isQuestionMark(_ lines: [String]) -> Bool {

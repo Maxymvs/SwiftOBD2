@@ -54,9 +54,9 @@ public enum OEMAddressingGateError: Error, Equatable {
 /// - J1939 (`A`) and the user CAN protocols (`B`, `C`) admit nothing: J1939 doesn't speak
 ///   OBD-II, and B/C have a user-set id width and no parser in this package, so no shape can be
 ///   tied to them.
-/// - After an unresolved 29-bit batch, recovery requires a confirmed protocol and a whole,
+/// - After an unresolved qualified batch, recovery requires a confirmed protocol and a whole,
 ///   unmixed prompt. The discovery probe after `ATSP0` can run but cannot open the gate before
-///   `ATDPN` confirms the protocol. A new non-29-bit protocol may be proven after reset.
+///   `ATDPN` confirms the protocol. A different protocol may be proven after reset.
 /// - For other batches, the existing probe accepts any complete shape without protocol evidence.
 final class OEMAddressingGate: @unchecked Sendable {
     /// Process-wide: the adapter stays misconfigured whichever transport object talks to it next.
@@ -94,7 +94,7 @@ final class OEMAddressingGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var phases: [UUID: Phase] = [:]
-    /// A failed 29-bit restore requires strict recovery even across a link change.
+    /// A failed qualified-route restore requires strict recovery even across a link change.
     private var strictRecoveryPeripherals: Set<UUID> = []
 
     func phase(of peripheral: UUID) -> Phase? {

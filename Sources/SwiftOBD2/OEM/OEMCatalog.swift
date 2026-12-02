@@ -77,6 +77,8 @@ public enum OEMTarget: Hashable, Sendable {
     /// BMW ISO-TP extended addressing: requests on 6F1 with the module address as the first data
     /// byte; replies on `0x600 | address` with F1 as the first data byte.
     case bmwExtended(address: UInt8)
+    /// Downloaded BMW engine reads on 6F1/12 → 612/F1, with a measured current-link qualification.
+    case qualifiedBMWExtended
 
     /// The CAN id the module answers on.
     var responseID: UInt32 {
@@ -84,6 +86,7 @@ public enum OEMTarget: Hashable, Sendable {
         case let .standard11Bit(_, response): return UInt32(response)
         case let .standard29Bit(_, response): return response
         case let .bmwExtended(address): return 0x600 | UInt32(address)
+        case .qualifiedBMWExtended: return 0x600 | UInt32(Self.bmwEngineAddress)
         }
     }
 
@@ -91,6 +94,8 @@ public enum OEMTarget: Hashable, Sendable {
         if case .standard29Bit = self { return true }
         return false
     }
+
+    var requiresQualification: Bool { is29Bit || self == .qualifiedBMWExtended }
 
     func supportsProtocol(_ value: PROTOCOL?) -> Bool {
         is29Bit ? (value == .protocol7 || value == .protocol9) : (value == .protocol6 || value == .protocol8)
@@ -100,12 +105,13 @@ public enum OEMTarget: Hashable, Sendable {
     var replyExtendedAddress: UInt8? {
         switch self {
         case .standard11Bit, .standard29Bit: return nil
-        case .bmwExtended: return OEMTarget.bmwTesterAddress
+        case .bmwExtended, .qualifiedBMWExtended: return Self.bmwTesterAddress
         }
     }
 
     /// BMW's tester (diagnostic tool) address: requests go out on 0x600 | F1.
     static let bmwTesterAddress: UInt8 = 0xF1
+    static let bmwEngineAddress: UInt8 = 0x12
 }
 
 /// How much evidence backs a command.

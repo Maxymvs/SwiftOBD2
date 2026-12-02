@@ -65,16 +65,22 @@ enum OEMAdapterCommand {
                 "ATCRA " + hex8(response),
             ]
         case let .bmwExtended(address):
-            let tester = 0x600 | UInt16(OEMTarget.bmwTesterAddress)
-            return [
-                extendedAddress(address),
-                header(tester),
-                receiveAddress(UInt16(target.responseID)),
-                flowControlHeader(tester),
-                flowControlData(address: address),
-                flowControlUserDefined,
-            ]
+            return bmwSetup(address: address, response: UInt16(target.responseID))
+        case .qualifiedBMWExtended:
+            return bmwSetup(address: OEMTarget.bmwEngineAddress, response: UInt16(target.responseID))
         }
+    }
+
+    private static func bmwSetup(address: UInt8, response: UInt16) -> [String] {
+        let tester = 0x600 | UInt16(OEMTarget.bmwTesterAddress)
+        return [
+            extendedAddress(address),
+            header(tester),
+            receiveAddress(response),
+            flowControlHeader(tester),
+            flowControlData(address: address),
+            flowControlUserDefined,
+        ]
     }
 
     /// Commands that undo `setup(for:)`, ending with the functional header. Each must answer
@@ -85,7 +91,7 @@ enum OEMAdapterCommand {
             return [functionalHeader]
         case .standard29Bit:
             return [automaticReceive, functionalHeader29Bit]
-        case .bmwExtended:
+        case .bmwExtended, .qualifiedBMWExtended:
             return [flowControlAutomatic, automaticReceive, extendedAddressOff, functionalHeader]
         }
     }
