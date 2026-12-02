@@ -292,10 +292,16 @@ final class OEMBatchExecutorTests: XCTestCase {
     }
 
     func testOtherRespondersAreIgnoredWhenTheModuleAnswers() async throws {
-        let channel = ScriptedOEMChannel()
-        channel.reads["22028D"] = .lines(["7E90562028D0000", "SEARCHING...", "7E80562028D0CE2"])
-        let result = await run(try OEMTestCatalog.batch("test-vw", ["E.028D"]), channel)
-        XCTAssertEqual(try XCTUnwrap(number(result.reads[0].outcome, "ECU_T")), 56.7, accuracy: 1e-9)
+        let foreign = "7E90562028D0000"
+        let expected = "7E80562028D0CE2"
+        for frames in [[foreign, expected], [expected, foreign]] {
+            let channel = ScriptedOEMChannel()
+            channel.reads["22028D"] = .lines(["SEARCHING..."] + frames)
+            let result = await run(try OEMTestCatalog.batch("test-vw", ["E.028D"]), channel)
+            XCTAssertEqual(try XCTUnwrap(number(result.reads[0].outcome, "ECU_T")), 56.7, accuracy: 1e-9)
+            XCTAssertEqual(channel.commands, ["ATSH 7E0", "22028D"] + Self.functionalRestore)
+            XCTAssertEqual(result.adapterState, .functional)
+        }
     }
 
     func testIdentifierEchoMismatch() async throws {

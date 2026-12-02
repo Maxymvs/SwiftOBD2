@@ -2,7 +2,7 @@
 //  OEMReply.swift
 //  SwiftOBD2
 //
-//  Judges the raw lines of one Mode 22 read against the request that produced them.
+//  Judges the raw lines of one manufacturer read against the request that produced them.
 //
 //  The adapter runs with headers on and spaces off, so each frame line is the responder's 3-hex
 //  CAN id, then (BMW only) one extended-address byte that must be F1, then the ISO-TP PCI and
@@ -14,10 +14,30 @@
 import Foundation
 
 enum OEMReply {
+    struct Assessment {
+        let outcome: OEMReadOutcome
+        /// The reply was malformed and more data may still arrive.
+        let requiresResynchronization: Bool
+    }
+
     /// The outcome of one read: exactly one `OEMReadOutcome`, never a value from the wrong place.
     static func outcome(lines: [String], target: OEMTarget, command: OEMCatalogCommand) -> OEMReadOutcome {
+        assess(lines: lines, target: target, command: command).outcome
+    }
+
+    static func assess(lines: [String], target: OEMTarget, command: OEMCatalogCommand) -> Assessment {
+        let reply = reassemble(lines: lines, target: target, request: command.request)
+        let outcome = decode(reply, command: command)
+        guard case .service21 = command.request, case .malformed = outcome else {
+            return Assessment(outcome: outcome, requiresResynchronization: false)
+        }
+        return Assessment(outcome: outcome, requiresResynchronization: reply.mayHaveMoreData)
+    }
+
+    private static func decode(_ reply: Reassembly, command: OEMCatalogCommand) -> OEMReadOutcome {
+        let request = command.request
         let message: [UInt8]
-        switch reassemble(lines: lines, target: target) {
+        switch reply {
         case .nothing:
             return .noAnswer
         case .otherRespondersOnly:
@@ -28,25 +48,30 @@ enum OEMReply {
             return .malformed(.incomplete)
         case let .messages(messages):
             // "Response pending" is the module asking for patience; the answer follows it.
-            guard let first = messages.first(where: { !isResponsePending($0) }) else {
+            let pending = [0x7F, request.serviceID, 0x78]
+            let remaining = messages.drop(while: { $0 == pending })
+            guard let first = remaining.first else {
                 return .responsePendingOnly
+            }
+            // Service 21 admits one terminal message, after any matching pendings. An extra
+            // message, including a pending after the terminal, makes the whole reply ambiguous.
+            if case .service21 = request, remaining.count != 1 {
+                return .malformed(.corruptedFrame)
             }
             message = first
         }
 
         if message.first == 0x7F {
-            guard message.count == 3, message[1] == 0x22 else { return .malformed(.unexpectedService) }
+            guard message.count == 3, message[1] == request.serviceID else {
+                return .malformed(.unexpectedService)
+            }
             return .negativeResponse(code: message[2])
         }
-        guard message.first == 0x62 else { return .malformed(.unexpectedService) }
-        guard message.count >= 3,
-              message[1] == UInt8(command.dataIdentifier >> 8),
-              message[2] == UInt8(command.dataIdentifier & 0xFF)
-        else {
-            return .malformed(.identifierMismatch)
-        }
+        let echo = request.positiveEcho
+        guard message.first == echo[0] else { return .malformed(.unexpectedService) }
+        guard message.starts(with: echo) else { return .malformed(.identifierMismatch) }
 
-        let payload = Array(message.dropFirst(3))
+        let payload = Array(message.dropFirst(echo.count))
         if !command.replyLengths.isEmpty, !command.replyLengths.contains(payload.count) {
             return .malformed(.unexpectedLength)
         }
@@ -62,13 +87,9 @@ enum OEMReply {
         return .values(values)
     }
 
-    static func isResponsePending(_ message: [UInt8]) -> Bool {
-        message == [0x7F, 0x22, 0x78]
-    }
-
     // MARK: Reassembly
 
-    enum Reassembly: Equatable {
+    private enum Reassembly {
         /// No frame at all: `NO DATA`, status text, an empty reply.
         case nothing
         /// Frames arrived, none of them from the expected responder.
@@ -77,11 +98,26 @@ enum OEMReply {
         case incomplete
         /// The expected responder's complete messages, in arrival order.
         case messages([[UInt8]])
+
+        var mayHaveMoreData: Bool {
+            switch self {
+            case .corrupted, .incomplete:
+                // The damaged, mixed, or partial reply may still have continuations.
+                return true
+            case let .messages(messages):
+                // Even a pending from another service or with extra bytes can precede a late answer.
+                return messages.contains { $0.count >= 3 && $0[0] == 0x7F && $0[2] == 0x78 }
+            case .nothing, .otherRespondersOnly:
+                return false
+            }
+        }
     }
 
-    /// The expected responder's messages. Frames from any other id are ignored.
-    static func reassemble(lines: [String], target: OEMTarget) -> Reassembly {
+    /// Service 21 requires a single physical responder throughout the read. Service 22
+    /// filters other CAN IDs and decodes the expected responder's frames.
+    private static func reassemble(lines: [String], target: OEMTarget, request: OEMReadRequest) -> Reassembly {
         let responder = String(format: "%03X", target.responseID)
+        let echo = OEMRequestPolicy.wireRequest(for: request)
         var state = Reassembler(extendedAddress: target.replyExtendedAddress)
         var heardResponder = false
         var heardOthers = false
@@ -96,6 +132,7 @@ enum OEMReply {
                 heardResponder = true
                 state.consume(String(line.dropFirst(responder.count)))
             } else if line.count > responder.count, line.allSatisfy(\.isHexDigit) {
+                if case .service21 = request, line == echo { continue }
                 heardOthers = true
             }
             // Anything else is adapter status text (`NO DATA`, `SEARCHING...`, `STOPPED`, `?`).
@@ -103,11 +140,14 @@ enum OEMReply {
 
         if adapterOverflow { return .corrupted }
         guard heardResponder else { return heardOthers ? .otherRespondersOnly : .nothing }
+        // Check the entire exchange, including frames after a complete message. A mixed
+        // exchange cannot establish that all responses are complete, so restore needs proof.
+        if case .service21 = request, heardOthers { return .corrupted }
         return state.result
     }
 
     /// Strict ISO-TP reassembly for one responder.
-    struct Reassembler {
+    private struct Reassembler {
         let extendedAddress: UInt8?
         private(set) var messages: [[UInt8]] = []
         private var payload: [UInt8] = []

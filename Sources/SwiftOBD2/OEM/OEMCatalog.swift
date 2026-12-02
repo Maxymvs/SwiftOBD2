@@ -2,8 +2,8 @@
 //  OEMCatalog.swift
 //  SwiftOBD2
 //
-//  The manufacturer (OEM) live-data catalog: which modules a vehicle has, which Mode 22 data
-//  identifiers each module answers, and how every signal in a reply is decoded. The catalog is
+//  The manufacturer (OEM) live-data catalog: which modules a vehicle has, which read requests
+//  each module answers, and how every signal in a reply is decoded. The catalog is
 //  adapted from OBDb (CC BY-SA 4.0) by the catalog pipeline; this side only loads it, strictly.
 //
 //  Instances come only from `OEMCatalog(data:)`, so every value the transport ever sees went
@@ -104,17 +104,52 @@ public enum OEMEvidence: String, Sendable, Equatable {
     case catalog
 }
 
-/// One Mode 22 read: a data identifier on one module, and the signals packed in its reply.
+/// One read-only manufacturer request, with its identifier width fixed by its service.
+public enum OEMReadRequest: Hashable, Sendable {
+    case service21(pid: UInt8)
+    case service22(did: UInt16)
+
+    /// The identifier as uppercase hex, including any leading zeros.
+    public var identifierHex: String {
+        switch self {
+        case let .service21(pid): return String(format: "%02X", pid)
+        case let .service22(did): return String(format: "%04X", did)
+        }
+    }
+
+    var serviceID: UInt8 {
+        switch self {
+        case .service21: return 0x21
+        case .service22: return 0x22
+        }
+    }
+
+    var positiveEcho: [UInt8] {
+        switch self {
+        case let .service21(pid): return [serviceID + 0x40, pid]
+        case let .service22(did): return [serviceID + 0x40, UInt8(did >> 8), UInt8(did & 0xFF)]
+        }
+    }
+}
+
+/// One read on one module, and the signals packed in its reply.
 public struct OEMCatalogCommand: Sendable, Equatable {
     public let id: String
     public let moduleID: String
-    public let dataIdentifier: UInt16
+    public let request: OEMReadRequest
+    /// Numeric identifier retained for existing callers. Use `request` to distinguish PID and DID.
+    public var dataIdentifier: UInt16 {
+        switch request {
+        case let .service21(pid): return UInt16(pid)
+        case let .service22(did): return did
+        }
+    }
     /// Upstream's suggested poll period, in seconds.
     public let frequency: Double
     /// Upstream's `fcm1`: the reply may need explicit flow control.
     public let usesFlowControl: Bool
     public let evidence: OEMEvidence
-    /// Payload byte counts (after `62 <DID>`) a real reply has had. Empty means unknown.
+    /// Payload byte counts after the service and identifier echo. Empty means unknown for service 22.
     public let replyLengths: [Int]
     public let signals: [OEMCatalogSignal]
 }

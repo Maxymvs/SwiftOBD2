@@ -4,8 +4,8 @@
 //
 //  Every adapter command the OEM path can send, in one table, so the vocabulary is auditable.
 //
-//  Only configurations proven on real cars are here (oem-data-parity-plan §9, §13):
-//  - VW engine/transmission: `ATSH 7E0`/`7E1` with the adapter's automatic flow control;
+//  The same addressing configurations are used for all supported manufacturer reads:
+//  - Standard physical CAN: `ATSH 7E0`/`7E1` with the adapter's automatic flow control;
 //    restore `ATSH 7DF`.
 //  - BMW: extended addressing with explicit flow control that carries the module address;
 //    restore `ATFCSM 0`, `ATAR`, bare `ATCEA`, `ATSH 7DF`.
@@ -26,7 +26,7 @@ import Foundation
 enum OEMAdapterCommand {
     /// The functional header every other request in the app assumes.
     static let functionalHeader = "ATSH 7DF"
-    /// The only vehicle request besides `22 <DID>`: proof that functional addressing works again.
+    /// Proof that functional addressing works again after a batch of manufacturer requests.
     static let verificationRequest = "0100"
 
     static func header(_ id: UInt16) -> String { "ATSH " + hex3(id) }

@@ -56,7 +56,9 @@ extension OEMCatalog {
 }
 
 enum OEMCatalogLoader {
-    static let commandKeys: Set<String> = ["id", "module", "did", "freq", "fcm1", "evidence", "replyLengths", "signals"]
+    static let commandKeys: Set<String> = [
+        "id", "module", "service", "pid", "did", "freq", "fcm1", "evidence", "replyLengths", "signals",
+    ]
     static let signalKeys: Set<String> = ["id", "name", "path", "fmt", "description", "suggestedMetric"]
     static let formatKeys: Set<String> = [
         "bix", "len", "blsb", "sign", "mul", "div", "add", "min", "max", "unit", "nullmin", "nullmax", "map",
@@ -193,13 +195,13 @@ enum OEMCatalogLoader {
 
         let id = try fields.rejectingString("id")
         let moduleID = try fields.rejectingString("module")
-        let didText = try fields.rejectingString("did")
-        guard let didValue = hex(didText, digits: 4) else { throw Rejected(reason: .invalidDataIdentifier) }
-        let dataIdentifier = UInt16(didValue)
-        guard !OEMRequestPolicy.deniedDataIdentifiers.contains(dataIdentifier) else {
-            throw Rejected(reason: .deniedDataIdentifier)
+        let request = try self.request(fields)
+        guard let module = modules.first(where: { $0.id == moduleID }) else {
+            throw Rejected(reason: .unknownModule)
         }
-        guard modules.contains(where: { $0.id == moduleID }) else { throw Rejected(reason: .unknownModule) }
+        if case .service21 = request, !OEMRequestPolicy.allowsTarget(module.target, for: request) {
+            throw Rejected(reason: .invalidField("module"))
+        }
 
         guard let frequency = fields.number("freq"), frequency > 0, frequency.isFinite else {
             throw Rejected(reason: .invalidField("freq"))
@@ -225,6 +227,12 @@ enum OEMCatalogLoader {
                 replyLengths.append(length)
             }
         }
+        if case .service21 = request {
+            // Classic ISO-TP has a 12-bit length, including the two-byte positive echo.
+            guard !replyLengths.isEmpty, replyLengths.allSatisfy({ (1...4093).contains($0) }) else {
+                throw Rejected(reason: .invalidField("replyLengths"))
+            }
+        }
 
         guard let signalEntries = object["signals"] as? [Any] else { throw Rejected(reason: .noSignals) }
         guard !signalEntries.isEmpty else { throw Rejected(reason: .noSignals) }
@@ -238,13 +246,35 @@ enum OEMCatalogLoader {
         return OEMCatalogCommand(
             id: id,
             moduleID: moduleID,
-            dataIdentifier: dataIdentifier,
+            request: request,
             frequency: frequency,
             usesFlowControl: usesFlowControl,
             evidence: evidence,
             replyLengths: replyLengths,
             signals: signals
         )
+    }
+
+    private static func request(_ fields: OEMJSONObject) throws -> OEMReadRequest {
+        let service = fields.object["service"] == nil ? "22" : try fields.rejectingString("service")
+        switch service {
+        case "21":
+            guard fields.object["did"] == nil else { throw Rejected(reason: .invalidField("did")) }
+            let pidText = try fields.rejectingString("pid")
+            guard let pid = hex(pidText, digits: 2) else { throw Rejected(reason: .invalidField("pid")) }
+            return .service21(pid: UInt8(pid))
+        case "22":
+            guard fields.object["pid"] == nil else { throw Rejected(reason: .invalidField("pid")) }
+            let didText = try fields.rejectingString("did")
+            guard let did = hex(didText, digits: 4) else { throw Rejected(reason: .invalidDataIdentifier) }
+            let identifier = UInt16(did)
+            guard !OEMRequestPolicy.deniedDataIdentifiers.contains(identifier) else {
+                throw Rejected(reason: .deniedDataIdentifier)
+            }
+            return .service22(did: identifier)
+        default:
+            throw Rejected(reason: .invalidField("service"))
+        }
     }
 
     private static func signal(_ entry: Any) throws -> OEMCatalogSignal {

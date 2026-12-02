@@ -226,7 +226,7 @@ struct OEMBatchExecutor {
                 var lines: [String]
                 do {
                     lines = try await channel.send(
-                        OEMRequestPolicy.wireRequest(for: command.dataIdentifier),
+                        OEMRequestPolicy.wireRequest(for: command.request),
                         deadline: Swift.min(now + Self.readTimeout, deadline)
                     )
                 } catch {
@@ -251,15 +251,15 @@ struct OEMBatchExecutor {
                     break reads
                 }
 
-                var outcome = OEMReply.outcome(lines: lines, target: target, command: command)
+                var reply = OEMReply.assess(lines: lines, target: target, command: command)
                 // "Response pending" and then a prompt: the answer is still coming. Keep
                 // listening under the same mutex and deadline; never ask again.
                 let pendingDeadline = Swift.min(clock.now() + Self.responsePendingWindow, deadline)
-                while outcome == .responsePendingOnly {
+                while reply.outcome == .responsePendingOnly {
                     do {
                         guard clock.now() < pendingDeadline else { throw BLEMessageProcessorError.responseTimeout }
                         lines += try await channel.listen(deadline: pendingDeadline)
-                        outcome = OEMReply.outcome(lines: lines, target: target, command: command)
+                        reply = OEMReply.assess(lines: lines, target: target, command: command)
                     } catch {
                         switch Self.classify(error) {
                         case .noData:
@@ -284,7 +284,14 @@ struct OEMBatchExecutor {
                         break reads
                     }
                 }
-                outcomes[index] = outcome
+                outcomes[index] = reply.outcome
+                if reply.requiresResynchronization {
+                    // A continuation or a final for any pending service may still arrive.
+                    // Prove the stream again before restore.
+                    channel.requireResynchronization()
+                    stop(nil, skipping: .streamOutOfSync)
+                    break reads
+                }
             }
         }
 

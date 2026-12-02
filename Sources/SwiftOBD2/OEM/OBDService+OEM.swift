@@ -2,7 +2,7 @@
 //  OBDService+OEM.swift
 //  SwiftOBD2
 //
-//  The public entry point for manufacturer (Mode 22) live data. The only way in is a typed
+//  The public entry point for manufacturer live data. The only way in is a typed
 //  `OEMReadBatch` built from catalog definitions; there is no raw request here.
 //
 
@@ -28,7 +28,7 @@ extension OBDService {
         OEMAddressingGate.shared.isUnresolved(adapterID)
     }
 
-    /// Reads up to four manufacturer data identifiers from one module, under one exclusive
+    /// Reads up to four manufacturer identifiers from one module, under one exclusive
     /// acquisition of the adapter: configure, read, restore functional addressing, verify.
     ///
     /// Never throws. Every read gets a typed outcome; `failure` says why a batch stopped early or
@@ -75,7 +75,7 @@ extension OBDService {
         do {
             try OEMRequestPolicy.validate(
                 target: batch.module.target,
-                dataIdentifiers: batch.commands.map(\.dataIdentifier)
+                requests: batch.commands.map(\.request)
             )
         } catch let violation as OEMPolicyViolation {
             return notStarted(.policy(violation))

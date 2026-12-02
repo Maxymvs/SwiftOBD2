@@ -55,11 +55,11 @@ public struct OEMReadResult: Sendable, Equatable {
 
 public enum OEMReadOutcome: Sendable, Equatable {
     case values([OEMSignalValue])
-    /// `7F 22 <code>`, e.g. 0x31 "request out of range" or 0x33 "security access denied".
+    /// `7F <requested service> <code>`, such as 0x31 for "request out of range".
     case negativeResponse(code: UInt8)
     /// Nothing came back (`NO DATA`, an empty reply, or no answer in time).
     case noAnswer
-    /// The module answered "response pending" (`7F 22 78`) and its real answer didn't arrive
+    /// The module answered "response pending" (`7F <requested service> 78`) and its real answer didn't arrive
     /// while the batch kept listening. Never a value, and never asked a second time.
     case responsePendingOnly
     /// Frames arrived, but none from the module that was asked.
@@ -69,13 +69,13 @@ public enum OEMReadOutcome: Sendable, Equatable {
 }
 
 public enum OEMMalformedReply: Sendable, Equatable {
-    /// A frame was out of sequence, over-long, not hex, or otherwise damaged.
+    /// A frame was damaged or the sequence of messages was ambiguous.
     case corruptedFrame
     /// A multi-frame reply stopped before its declared length.
     case incomplete
-    /// The reply wasn't `62` (or `7F 22 …`).
+    /// The reply's positive service or negative service echo didn't match the request.
     case unexpectedService
-    /// `62` echoed a different identifier.
+    /// The positive reply's identifier echo didn't match the request.
     case identifierMismatch
     /// The payload length isn't one the catalog has seen from a real car.
     case unexpectedLength
@@ -88,8 +88,8 @@ public enum OEMSkipReason: Sendable, Equatable {
     case cancelled
     case configurationFailed
     case linkLost
-    /// An earlier command in the batch got no prompt, so its answer could still arrive and be
-    /// mistaken for this read's. This read was never sent.
+    /// More data from an earlier command could arrive and be mistaken for this read's answer.
+    /// This read was never sent.
     case streamOutOfSync
     /// The caller's admission check said no before this read was sent.
     case admissionRevoked

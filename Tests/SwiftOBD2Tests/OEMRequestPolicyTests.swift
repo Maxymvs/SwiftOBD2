@@ -52,6 +52,28 @@ final class OEMRequestPolicyTests: XCTestCase {
         }
     }
 
+    func testService21PolicyKeepsServiceAndIdentifierWidthDistinct() throws {
+        let engine = OEMTarget.standard11Bit(request: 0x7E0, response: 0x7E8)
+        let controller = OEMTarget.standard11Bit(request: 0x7E1, response: 0x7E9)
+        let pid = OEMReadRequest.service21(pid: 0x05)
+        let did = OEMReadRequest.service22(did: 0x0005)
+        XCTAssertEqual(OEMRequestPolicy.allowedService21Targets, [engine, controller])
+        for target in [engine, controller] {
+            XCTAssertNoThrow(try OEMRequestPolicy.validate(target: target, requests: [pid, did]))
+            XCTAssertThrowsError(try OEMRequestPolicy.validate(target: target, requests: [pid, pid])) {
+                XCTAssertEqual($0 as? OEMPolicyViolation, .duplicateCommand)
+            }
+        }
+        for target in OEMRequestPolicy.allowedTargets.subtracting([engine, controller]) {
+            XCTAssertThrowsError(try OEMRequestPolicy.validate(target: target, requests: [pid, did])) {
+                XCTAssertEqual($0 as? OEMPolicyViolation, .targetNotAllowed)
+            }
+        }
+        XCTAssertEqual(OEMRequestPolicy.wireRequest(for: pid), "2105")
+        XCTAssertEqual(OEMRequestPolicy.wireRequest(for: did), "220005")
+        XCTAssertEqual(OEMRequestPolicy.wireRequest(for: .service21(pid: 0xFF)), "21FF")
+    }
+
     // MARK: Shape
 
     func testBatchShapeRules() {
