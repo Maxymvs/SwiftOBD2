@@ -26,14 +26,15 @@ enum OEMReply {
     }
 
     static func assess(lines: [String], target: OEMTarget, command: OEMCatalogCommand) -> Assessment {
-        let strict = target.requiresQualification || command.request.serviceID == 0x21
+        let service21 = command.request.serviceID == 0x21
+        let strict = target.requiresQualification || service21
         let reply = reassemble(lines: lines, target: target, request: command.request, strict: strict)
         let outcome = decode(reply, command: command, strict: strict)
         let requiresResynchronization: Bool
         switch outcome {
         case .malformed where strict:
-            requiresResynchronization = target == .qualifiedBMWExtended || reply.mayHaveMoreData
-        case .wrongResponder where target == .qualifiedBMWExtended:
+            requiresResynchronization = service21 || target == .qualifiedBMWExtended || reply.mayHaveMoreData
+        case .wrongResponder where service21 || target == .qualifiedBMWExtended:
             requiresResynchronization = true
         default:
             requiresResynchronization = false
@@ -125,11 +126,10 @@ enum OEMReply {
     private static func reassemble(
         lines: [String], target: OEMTarget, request: OEMReadRequest, strict: Bool
     ) -> Reassembly {
-        if target.requiresQualification {
+        if strict {
             return reassembleExactResponder(lines: lines, target: target, request: request)
         }
         let responder = String(format: "%03X", target.responseID)
-        let echo = OEMRequestPolicy.wireRequest(for: request)
         var state = Reassembler(extendedAddress: target.replyExtendedAddress)
         var heardResponder = false
         var heardOthers = false
@@ -144,7 +144,6 @@ enum OEMReply {
                 heardResponder = true
                 state.consume(String(line.dropFirst(responder.count)))
             } else if line.count > responder.count, line.allSatisfy(\.isHexDigit) {
-                if strict, line == echo { continue }
                 heardOthers = true
             }
             // Anything else is adapter status text (`NO DATA`, `SEARCHING...`, `STOPPED`, `?`).
@@ -152,9 +151,6 @@ enum OEMReply {
 
         if adapterOverflow { return .corrupted }
         guard heardResponder else { return heardOthers ? .otherRespondersOnly : .nothing }
-        // Check the entire exchange, including frames after a complete message. A mixed
-        // exchange cannot establish that all responses are complete, so restore needs proof.
-        if strict, heardOthers { return .corrupted }
         return state.result
     }
 
@@ -167,14 +163,19 @@ enum OEMReply {
         guard lines.allSatisfy({ $0.allSatisfy(\.isASCII) }) else { return .corrupted }
         let responder = String(format: target.is29Bit ? "%08X" : "%03X", target.responseID)
         let echo = OEMRequestPolicy.wireRequest(for: request)
+        let service21 = request.serviceID == 0x21
+        let prompt = normalizedPromptLines(lines)
+        let reply = prompt.dropFirst(prompt.first == echo ? 1 : 0)
+        // SEARCHING is a progress notice when it precedes the Service 21 answer.
+        let answer = reply.dropFirst(service21 && reply.first == "SEARCHING..." ? 1 : 0)
+        if service21, answer.isEmpty { return .corrupted }
         var state = Reassembler(
             extendedAddress: target.replyExtendedAddress, checksVINBytes: target == .qualifiedBMWExtended
         )
         var heardResponder = false
         var heardOthers = false
         var noData = false
-        for (index, line) in normalizedPromptLines(lines).enumerated() {
-            if index == 0, line == echo { continue }
+        for line in answer {
             if line == "NODATA", !noData {
                 noData = true
             } else if line.hasPrefix(responder) {

@@ -793,13 +793,13 @@ class OBDMessageProcessor {
                 exchange = tracker
             }
             let strict = request.kind != .probe && exchangeRequiresWholePrompt
+            let service21 = strict && exchangeCommand?.hasPrefix("21") == true
             var ambiguous = filtered.ambiguousCurrent
             if lines.count < originalCount {
                 wireLog.record(.discardedLateResponse(byteCount: length))
                 // The old answer may share a prompt with the adapter echoing the new write.
-                if !ambiguous, lines.allSatisfy({ Self.compacted($0) == request.command }) { continue }
-                // A qualified addressed exchange or recovery needs the whole prompt as evidence;
-                // a stale frame in the same prompt cannot be discarded to make it pass.
+                if !service21, !ambiguous, lines.allSatisfy({ Self.compacted($0) == request.command }) { continue }
+                // An exchange that requires its whole prompt cannot use a reply with stale frames removed.
                 ambiguous = ambiguous || strict
             }
             // A damaged prompt cannot prove the stream, even if it included adapter text
@@ -817,9 +817,9 @@ class OBDMessageProcessor {
                     continue // Not an answer: the listen goes on until its deadline.
                 case .command:
                     // Reported as before (no data), but the command's real answer may still
-                    // be on its way.
+                    // be on its way. Service 21 needs evidence that the prompt belongs to it.
                     markDirtyLocked(unanswered: request.command)
-                    outcome = .failure(BLEManagerError.noData)
+                    outcome = service21 ? .failure(OBDStreamError.ambiguousResponse) : .failure(BLEManagerError.noData)
                 }
             } else if strict ? lines.count == 1 && Self.compacted(lines[0]) == "NODATA"
                              : lines.first?.uppercased().contains("NO DATA") == true {

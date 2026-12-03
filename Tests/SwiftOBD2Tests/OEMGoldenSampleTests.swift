@@ -238,7 +238,7 @@ final class OEMGoldenSampleTests: XCTestCase {
         let expected = OEMReply.outcome(lines: response, target: batch.module.target, command: batch.commands[0])
         guard case .values = expected else { return XCTFail("Expected decoded catalyst values") }
         for (step, listenCount) in [
-            (ScriptedOEMChannel.Step.lines(["21 05", "SEARCHING..."] + response + ["OK"]), 0),
+            (ScriptedOEMChannel.Step.lines(["21 05", "SEARCHING..."] + response), 0),
             (ScriptedOEMChannel.Step.lines([pending, pending] + response), 0),
             (.prompts([([pending], 0.05), ([pending], 0.20), (response, 0.30)]), 2),
         ] {
@@ -356,10 +356,128 @@ final class OEMGoldenSampleTests: XCTestCase {
         XCTAssertEqual(result.failure, .cancelled)
     }
 
+    func testService21WireRejectsMixedStatusAndFramesBeforeRestoring() async throws {
+        let did = OEMTestCatalog.command("E.028D", in: "test-vw")
+        let (batch, frames) = try lexusReplay(
+            vehicleID: "lexus-ct-200h-2011", fixture: Self.publisherFixture, followedBy: did
+        )
+        let pending = "7E8037F2178"
+        let failures = ["STOPPED", "CAN ERROR", "NO DATA", "OK", "21 05"].flatMap { status in
+            [frames + [status], [pending, ">"] + frames + [status]]
+        } + [
+            ["NO DATA"] + frames,
+            [pending, ">", "NO DATA"] + frames,
+            ["21 05", "21 05"] + frames,
+            ["7E903610512"] + frames,
+            ["", ">"] + frames
+        ]
+        for lines in failures {
+            let processor = OBDMessageProcessor()
+            let wire = FakeAdapterWire(processor: processor)
+            let exchange = BLECommandExchange(processor: processor, gate: OEMAddressingGate())
+            let channel = ExchangeOEMChannel(exchange: exchange, wire: wire)
+            wire.respond = { command in
+                switch command {
+                case "2105": return lines.joined(separator: "\r") + "\r>"
+                case "ATRV": return "14.1V\r>"
+                case "0100": return "7E8064100BE3FA813\r>"
+                default: return "OK\r>"
+                }
+            }
+
+            let result = await OEMBatchExecutor(batch: batch).run(on: channel)
+            XCTAssertEqual(result.reads.map(\.outcome), [.malformed(.corruptedFrame), .notAttempted(.streamOutOfSync)],
+                           "\(lines)")
+            XCTAssertEqual(wire.written, ["ATSH 7E0", "2105", "ATRV", "ATSH 7DF", "0100"], "\(lines)")
+            XCTAssertEqual(result.adapterState, .functional, "\(lines)")
+            XCTAssertFalse(processor.isStreamDirty, "\(lines)")
+        }
+    }
+
+    func testService21WireRejectsLateFramesStrippedFromInitialAndContinuationPrompts() async throws {
+        let did = OEMTestCatalog.command("E.028D", in: "test-vw")
+        let (batch, frames) = try lexusReplay(
+            vehicleID: "lexus-ct-200h-2011", fixture: Self.publisherFixture, followedBy: did
+        )
+        let positive = frames.joined(separator: "\r")
+        // The earlier Mode 01 request owns the late 41 05 response, even after the adapter
+        // answers a probe. Removing that frame must not make this Service 21 prompt pass.
+        for reply in [
+            "21 05\r7E80341053C\r\(positive)\r>",
+            "21 05\r7E80341053C\r>\(positive)\r>",
+            "21 05\r7E8037F2178\r>7E80341053C\r\(positive)\r>"
+        ] {
+            let processor = OBDMessageProcessor()
+            let wire = FakeAdapterWire(processor: processor)
+            let exchange = BLECommandExchange(processor: processor, gate: OEMAddressingGate())
+            let channel = ExchangeOEMChannel(exchange: exchange, wire: wire)
+            wire.respond = { command in
+                switch command {
+                case "0105": return "7E8037F0178\r>"
+                case "2105": return reply
+                case "ATRV": return "14.1V\r>"
+                case "0100": return "7E8064100BE3FA813\r>"
+                default: return "OK\r>"
+                }
+            }
+            _ = try await exchange.send("0105", retries: 1, responseTimeout: 0.4) { wire.target(channel.peripheral) }
+            processor.markStreamDirty()
+
+            let result = await OEMBatchExecutor(batch: batch).run(on: channel)
+            XCTAssertEqual(result.reads.map(\.outcome), [.malformed(.corruptedFrame), .notAttempted(.streamOutOfSync)])
+            XCTAssertEqual(wire.written, ["0105", "ATRV", "ATSH 7E0", "2105", "ATRV", "ATSH 7DF", "0100"])
+            XCTAssertEqual(result.adapterState, .functional)
+        }
+    }
+
+    func testService21WireCleanNoDataPendingAndValuesPreserveLegacyService22InTheSameBatch() async throws {
+        let did = OEMTestCatalog.command("E.028D", in: "test-vw")
+        let (batch, frames) = try lexusReplay(
+            vehicleID: "lexus-ct-200h-2011", fixture: Self.publisherFixture, followedBy: did
+        )
+        let expected21 = OEMReply.outcome(lines: frames, target: batch.module.target, command: batch.commands[0])
+        let expected22 = OEMReply.outcome(lines: ["7E80562028D0CE2"], target: batch.module.target, command: did)
+        guard case .values = expected21, case .values = expected22 else { return XCTFail("Expected decoded values") }
+        let positive = frames.joined(separator: "\r")
+        let pending = "7E8037F2178"
+        let cases: [(String, OEMReadOutcome, [String])] = [
+            ("NO DATA\r>", .noAnswer, ["22028D"]),
+            ("21 05\rNO DATA\r>", .noAnswer, ["22028D"]),
+            ("21 05\rSEARCHING...\r\(positive)\r>", expected21, ["22028D"]),
+            ("21 05\r\(pending)\r>\r>\(pending)\r>\(positive)\r>", expected21, ["22028D"]),
+            ("\(pending)\r>NO DATA\r>", .responsePendingOnly, ["ATRV"])
+        ]
+        for (reply, outcome, following) in cases {
+            let processor = OBDMessageProcessor()
+            let wire = FakeAdapterWire(processor: processor)
+            let exchange = BLECommandExchange(processor: processor, gate: OEMAddressingGate())
+            let channel = ExchangeOEMChannel(exchange: exchange, wire: wire)
+            wire.respond = { command in
+                switch command {
+                case "2105": return reply
+                case "22028D": return "NO DATA\r7E80562028D0CE2\r>"
+                case "ATRV": return "14.1V\r>"
+                case "0100": return "7E8064100BE3FA813\r>"
+                default: return "OK\r>"
+                }
+            }
+            let result = await OEMBatchExecutor(batch: batch).run(on: channel)
+            let legacyOutcome: OEMReadOutcome = following == ["22028D"] ? .noAnswer : .notAttempted(.streamOutOfSync)
+            XCTAssertEqual(result.reads.map(\.outcome), [outcome, legacyOutcome], reply)
+            XCTAssertEqual(wire.written, ["ATSH 7E0", "2105"] + following + ["ATSH 7DF", "0100"], reply)
+            XCTAssertEqual(result.adapterState, .functional, reply)
+        }
+    }
+
     private func lexusRXReplay(followedBy nextRead: OEMCatalogCommand? = nil) throws -> (OEMReadBatch, [String]) {
-        let vehicleID = "lexus-rx-2013"
-        let vehicle = try XCTUnwrap(try sampleCatalog(Self.transportFixture).vehicle(id: vehicleID))
-        let fixtureVehicle = try XCTUnwrap(try sampleCases(Self.transportFixture).vehicles.first { $0.id == vehicleID })
+        try lexusReplay(vehicleID: "lexus-rx-2013", fixture: Self.transportFixture, followedBy: nextRead)
+    }
+
+    private func lexusReplay(
+        vehicleID: String, fixture: String, followedBy nextRead: OEMCatalogCommand?
+    ) throws -> (OEMReadBatch, [String]) {
+        let vehicle = try XCTUnwrap(try sampleCatalog(fixture).vehicle(id: vehicleID))
+        let fixtureVehicle = try XCTUnwrap(try sampleCases(fixture).vehicles.first { $0.id == vehicleID })
         let testCase = try XCTUnwrap(fixtureVehicle.cases.first { $0.command == "7E0.7E8.2105" })
         let command = try XCTUnwrap(vehicle.commands.first { $0.id == testCase.command })
         guard let nextRead else {

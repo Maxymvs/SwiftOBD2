@@ -2076,8 +2076,8 @@ private final class BLEExclusiveCommandChannel: OEMCommandChannel {
         lock.withLock { unresolved }
     }
 
-    func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
-        try await sendLocked(command, deadline: deadline, authorization: nil)
+    func send(_ command: String, deadline: TimeInterval, requiresWholePrompt: Bool) async throws -> [String] {
+        try await sendLocked(command, deadline: deadline, authorization: nil, requiresWholePrompt: requiresWholePrompt)
     }
 
     func send(_ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization) async throws -> [String] {
@@ -2085,12 +2085,13 @@ private final class BLEExclusiveCommandChannel: OEMCommandChannel {
     }
 
     private func sendLocked(
-        _ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization?
+        _ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization?,
+        requiresWholePrompt: Bool = false
     ) async throws -> [String] {
         guard !lock.withLock({ closed }) else { throw BLEMessageProcessorError.staleRequestToken }
         return try await manager.sendExclusiveLocked(
             command, deadline: deadline, connection: connection, peripheralID: peripheralID,
-            authorization: authorization, requiresWholePrompt: lock.withLock { wholePrompts }
+            authorization: authorization, requiresWholePrompt: requiresWholePrompt || lock.withLock { wholePrompts }
         )
     }
 

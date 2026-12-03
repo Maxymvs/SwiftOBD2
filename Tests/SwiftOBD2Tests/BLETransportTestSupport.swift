@@ -123,10 +123,10 @@ final class ExchangeOEMChannel: OEMCommandChannel {
         self.peripheral = peripheral
     }
 
-    func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+    func send(_ command: String, deadline: TimeInterval, requiresWholePrompt: Bool) async throws -> [String] {
         try await exchange.send(
             command, retries: 1, responseTimeout: 0, deadline: deadline,
-            policy: .redacted, requiresWholePrompt: wholePrompts
+            policy: .redacted, requiresWholePrompt: requiresWholePrompt || wholePrompts
         ) {
             wire.target(peripheral)
         }

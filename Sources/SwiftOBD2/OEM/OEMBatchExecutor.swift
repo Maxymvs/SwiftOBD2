@@ -37,7 +37,7 @@ protocol OEMCommandChannel {
     /// The answer returned is this command's own: the transport writes only on a stream proven
     /// in sync. On a dirty stream it resynchronizes first, inside `deadline`, and when that
     /// fails the command is not written and the call throws `OBDStreamError.unsynchronized`.
-    func send(_ command: String, deadline: TimeInterval) async throws -> [String]
+    func send(_ command: String, deadline: TimeInterval, requiresWholePrompt: Bool) async throws -> [String]
     /// Sends a setup/read only while its published vehicle link still authorizes the write.
     func send(_ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization) async throws -> [String]
     /// Waits for one more prompt-terminated answer **without writing anything**, after a
@@ -58,6 +58,12 @@ protocol OEMCommandChannel {
     func markAddressingUnresolved(requiringStrictRecovery: Bool)
     /// Refuses a prompt from which the transport had to remove any stale frames.
     func requireWholePrompts()
+}
+
+extension OEMCommandChannel {
+    func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+        try await send(command, deadline: deadline, requiresWholePrompt: false)
+    }
 }
 
 /// Monotonic seconds. Injected so tests control every deadline.
@@ -143,11 +149,13 @@ struct OEMBatchExecutor {
             return await MainActor.run(body: admission)
         }
 
-        func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+        func send(
+            _ command: String, deadline: TimeInterval, requiresWholePrompt: Bool = false
+        ) async throws -> [String] {
             if let authorization {
                 return try await channel.send(command, deadline: deadline, authorization: authorization)
             }
-            return try await channel.send(command, deadline: deadline)
+            return try await channel.send(command, deadline: deadline, requiresWholePrompt: requiresWholePrompt)
         }
 
         // The first check that runs with the adapter held: whatever changed while this batch
@@ -242,6 +250,7 @@ struct OEMBatchExecutor {
         let configured = outcomes.allSatisfy { $0 == nil }
         if configured {
             reads: for (index, command) in batch.commands.enumerated() {
+                let service21 = command.request.serviceID == 0x21
                 if Task.isCancelled {
                     stop(.cancelled, skipping: .cancelled)
                     break
@@ -268,8 +277,14 @@ struct OEMBatchExecutor {
                 do {
                     lines = try await send(
                         OEMRequestPolicy.wireRequest(for: command.request),
-                        deadline: Swift.min(now + Self.readTimeout, deadline)
+                        deadline: Swift.min(now + Self.readTimeout, deadline),
+                        requiresWholePrompt: service21
                     )
+                } catch OBDStreamError.ambiguousResponse where service21 {
+                    outcomes[index] = .malformed(.corruptedFrame)
+                    channel.requireResynchronization()
+                    stop(nil, skipping: .streamOutOfSync)
+                    break reads
                 } catch {
                     let channelFailure = Self.classify(error)
                     if qualifiedBMW, channelFailure != .noData {
@@ -305,6 +320,11 @@ struct OEMBatchExecutor {
                         guard clock.now() < pendingDeadline else { throw BLEMessageProcessorError.responseTimeout }
                         lines += try await channel.listen(deadline: pendingDeadline)
                         reply = OEMReply.assess(lines: lines, target: target, command: command)
+                    } catch OBDStreamError.ambiguousResponse where service21 {
+                        outcomes[index] = .malformed(.corruptedFrame)
+                        channel.requireResynchronization()
+                        stop(nil, skipping: .streamOutOfSync)
+                        break reads
                     } catch {
                         switch Self.classify(error) {
                         case .noData:
@@ -313,7 +333,7 @@ struct OEMBatchExecutor {
                             // written only after the stream is proven again.
                             outcomes[index] = .responsePendingOnly
                             channel.requireResynchronization()
-                            if target.requiresQualification {
+                            if service21 || target.requiresQualification {
                                 stop(nil, skipping: .streamOutOfSync)
                                 break reads
                             }

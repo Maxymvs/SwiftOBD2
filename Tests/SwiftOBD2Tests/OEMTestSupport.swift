@@ -282,7 +282,7 @@ final class ScriptedOEMChannel: OEMCommandChannel {
 
     // MARK: OEMCommandChannel
 
-    func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+    func send(_ command: String, deadline: TimeInterval, requiresWholePrompt: Bool) async throws -> [String] {
         // Like the BLE send path: a cancelled task never writes.
         try Task.checkCancellation()
         if hasArrivedAnswer { dirty = true } // bytes nobody asked for are not this command's
