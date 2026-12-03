@@ -109,6 +109,7 @@ struct BLECommandExchange {
         responseTimeout: TimeInterval,
         deadline: TimeInterval? = nil,
         policy: OBDWireLogPolicy = .full,
+        requiresWholePrompt: Bool = false,
         resolveTarget: () throws -> Target
     ) async throws -> [String] {
         try Task.checkCancellation()
@@ -135,7 +136,10 @@ struct BLECommandExchange {
             do {
                 let token: RequestToken
                 do {
-                    token = try await armOnCleanStream(command, target: target, deadline: deadline)
+                    token = try await armOnCleanStream(
+                        command, target: target, deadline: deadline,
+                        requiresWholePrompt: requiresWholePrompt || gate.requiresStrictRecovery(target.peripheralID)
+                    )
                 } catch OBDStreamError.unsynchronized where deadline == nil {
                     // Ordinary callers see what they always saw when the adapter didn't answer.
                     throw BLEMessageProcessorError.responseTimeout
@@ -178,7 +182,9 @@ struct BLECommandExchange {
                     response = try await processor.awaitResponse(for: token, timeout: responseTimeout)
                 }
                 wireLog.record(.answered(command: command, lines: response, elapsed: now() - started), policy: policy)
-                noteAnswered(command, lines: response, peripheral: target.peripheralID)
+                processor.withCurrentRequest(token) {
+                    noteAnswered(command, lines: response, peripheral: target.peripheralID)
+                }
                 return response
             } catch let caught {
                 // A refusal by the binding is rethrown as the binding's own error and never
@@ -376,9 +382,13 @@ struct BLECommandExchange {
     /// can't be proven, and `OBDStreamError.reconnectRequired` when no probe could prove it. A
     /// deadline-bound caller gets either error as it is, so it can tell "never sent" from "sent
     /// and not answered"; ordinary callers get `.reconnectRequired` as it is too.
-    private func armOnCleanStream(_ command: String, target: Target, deadline: TimeInterval?) async throws -> RequestToken {
+    private func armOnCleanStream(
+        _ command: String, target: Target, deadline: TimeInterval?, requiresWholePrompt: Bool
+    ) async throws -> RequestToken {
         do {
-            return try await processor.beginRequestWaitingForECU(command: command, deadline: deadline)
+            return try await processor.beginRequestWaitingForECU(
+                command: command, deadline: deadline, requiresWholePrompt: requiresWholePrompt
+            )
         } catch OBDStreamError.unsynchronized {
             // Fall through to the proof.
         }
@@ -395,7 +405,9 @@ struct BLECommandExchange {
         }
         // Throws the same error when bytes arrived between the proof and the arm: still not
         // this command's stream.
-        return try await processor.beginRequestWaitingForECU(command: command, deadline: deadline)
+        return try await processor.beginRequestWaitingForECU(
+            command: command, deadline: deadline, requiresWholePrompt: requiresWholePrompt
+        )
     }
 
     /// A redacted exchange's answer may be parsed by the processor, and may arrive late, after

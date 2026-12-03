@@ -282,7 +282,7 @@ final class ScriptedOEMChannel: OEMCommandChannel {
 
     // MARK: OEMCommandChannel
 
-    func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+    func send(_ command: String, deadline: TimeInterval, requiresWholePrompt: Bool) async throws -> [String] {
         // Like the BLE send path: a cancelled task never writes.
         try Task.checkCancellation()
         if hasArrivedAnswer { dirty = true } // bytes nobody asked for are not this command's
@@ -323,6 +323,11 @@ final class ScriptedOEMChannel: OEMCommandChannel {
         }
     }
 
+    func send(_ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization) async throws -> [String] {
+        try authorization.check()
+        return try await send(command, deadline: deadline)
+    }
+
     func listen(deadline: TimeInterval) async throws -> [String] {
         listens.append(deadline)
         if Task.isCancelled { throw CancellationError() }
@@ -348,8 +353,14 @@ final class ScriptedOEMChannel: OEMCommandChannel {
         dirty = true
     }
 
-    func markAddressingUnresolved() {
+    // Scripted prompts are delivered whole; this double doesn't filter ECU frames.
+    func requireWholePrompts() {}
+
+    private(set) var markedRequiringStrictRecovery = false
+
+    func markAddressingUnresolved(requiringStrictRecovery: Bool) {
         markedUnresolved = true
+        markedRequiringStrictRecovery = requiringStrictRecovery
     }
 
     // MARK: Resynchronization (mirrors `OBDStreamResynchronizer.resynchronize`)

@@ -2,7 +2,7 @@
 //  OBDService+OEM.swift
 //  SwiftOBD2
 //
-//  The public entry point for manufacturer (Mode 22) live data. The only way in is a typed
+//  The public entry point for manufacturer live data. The only way in is a typed
 //  `OEMReadBatch` built from catalog definitions; there is no raw request here.
 //
 
@@ -16,7 +16,68 @@ enum OEMTransportError: Error, Equatable {
     case deadlineExpired
 }
 
+/// Positive qualification binds the actual vehicle link, adapter and connection epoch, and
+/// exact selected protocol. It cannot be applied after disconnect or to another setup.
+struct OEMQualifiedSession: Equatable, Sendable {
+    let target: OEMTarget
+    let vehicleLinkID: UUID
+    let adapterConnection: OBDAdapterConnectionSnapshot
+    let obdProtocol: PROTOCOL
+
+    init?(_ connection: OBDService.ManufacturerDataConnection, target: OEMTarget) {
+        let stamp = connection.adapterConnection
+        guard let peripheralID = stamp.peripheralID, connection.link.adapterID == peripheralID,
+              stamp.epoch != nil, let obdProtocol = connection.obdProtocol,
+              target.requiresQualification, target.supportsProtocol(obdProtocol) else { return nil }
+        self.target = target
+        self.vehicleLinkID = connection.link.id
+        self.adapterConnection = stamp
+        self.obdProtocol = obdProtocol
+    }
+}
+
+typealias OEMSessionQualifier = @Sendable (OEMQualifiedSession) -> OEMSessionQualification?
+
+struct OEMSessionQualification: Sendable {
+    let session: OEMQualifiedSession
+
+    /// The live rule is deliberately empty until a measured adapter/firmware record is
+    /// available. Identity banners and generic 29-bit OBD operation are insufficient.
+    /// Tests can inject a positive record through the internal service initializer.
+    static let measured: OEMSessionQualifier = { _ in nil }
+}
+
 extension OBDService {
+    /// Whether this exact vehicle link has a measured 29-bit manufacturer-read qualification.
+    /// This is a snapshot of the current setup and transport epoch. It sends no commands and
+    /// takes no command channel. A batch checks the qualification again once it holds the channel.
+    @MainActor
+    public func isManufacturer29BitQualified(on link: OBDVehicleLink) -> Bool {
+        isManufacturerQualified(for: OEMRequestPolicy.honda29Bit, on: link)
+    }
+
+    /// Whether this exact current link has a measured BMW extended Service 22 qualification.
+    /// This preflight sends no commands. The batch repeats it under the exclusive channel.
+    @MainActor
+    public func isManufacturerBMWExtendedQualified(on link: OBDVehicleLink) -> Bool {
+        isManufacturerQualified(for: .qualifiedBMWExtended, on: link)
+    }
+
+    @MainActor
+    private func isManufacturerQualified(for target: OEMTarget, on link: OBDVehicleLink) -> Bool {
+        guard connectionState == .connectedToVehicle, let connection = manufacturerDataConnection,
+              connection.link == link, qualifiedSession(for: target, on: connection) != nil else { return false }
+        return vehicleLink == link
+    }
+
+    private func qualifiedSession(for target: OEMTarget, on connection: ManufacturerDataConnection) -> OEMQualifiedSession? {
+        guard let session = OEMQualifiedSession(connection, target: target),
+              let peripheralID = session.adapterConnection.peripheralID,
+              !OEMAddressingGate.shared.isUnresolved(peripheralID),
+              qualifyOEMSession(session)?.session == session else { return nil }
+        return session
+    }
+
     /// Whether the adapter with this Bluetooth peripheral id is unresolved **right now**: a
     /// manufacturer batch left its addressing unverified and no verified recovery (reset,
     /// re-initialization, functional probe) has completed on it since. The transport refuses
@@ -28,7 +89,7 @@ extension OBDService {
         OEMAddressingGate.shared.isUnresolved(adapterID)
     }
 
-    /// Reads up to four manufacturer data identifiers from one module, under one exclusive
+    /// Reads up to four manufacturer identifiers from one module, under one exclusive
     /// acquisition of the adapter: configure, read, restore functional addressing, verify.
     ///
     /// Never throws. Every read gets a typed outcome; `failure` says why a batch stopped early or
@@ -42,6 +103,7 @@ extension OBDService {
     /// - Parameter admission: Asked once the adapter is held and again before every read. Return
     ///   `false` when the caller no longer owns this work (its request ended, the link or the car
     ///   changed, the module is no longer served); the batch then stops and restores.
+    ///   A qualified BMW batch also checks before returning readings.
     public func readManufacturerData(
         _ batch: OEMReadBatch,
         admission: OEMBatchAdmission? = nil
@@ -65,18 +127,11 @@ extension OBDService {
 
         guard connectionState == .connectedToVehicle,
               let connection = manufacturerDataConnection else { return notStarted(.notConnected) }
-        switch connection.obdProtocol {
-        case .protocol6, .protocol8:
-            break
-        default:
-            return notStarted(.unsupportedProtocol)
-        }
+        let target = batch.module.target
+        guard target.supportsProtocol(connection.obdProtocol) else { return notStarted(.unsupportedProtocol) }
         // The batch was validated when it was built; check again at the point of sending.
         do {
-            try OEMRequestPolicy.validate(
-                target: batch.module.target,
-                dataIdentifiers: batch.commands.map(\.dataIdentifier)
-            )
+            try OEMRequestPolicy.validate(target: target, commands: batch.commands)
         } catch let violation as OEMPolicyViolation {
             return notStarted(.policy(violation))
         } catch {
@@ -87,9 +142,24 @@ extension OBDService {
         let executor = OEMBatchExecutor(batch: batch)
         do {
             return try await connection.transport.withExclusiveCommandChannel(deadline: deadline) { channel in
-                await executor.run(on: channel, deadline: deadline, admission: admission, isLinkCurrent: {
-                    self.vehicleLink == connection.link
-                })
+                let verifiedProtocol: PROTOCOL?
+                if target.requiresQualification {
+                    try connection.authorization.check()
+                    guard self.vehicleLink == connection.link else { return notStarted(.linkLost) }
+                    guard let session = self.qualifiedSession(for: target, on: connection) else {
+                        return notStarted(.unsupportedTransport)
+                    }
+                    channel.requireWholePrompts()
+                    verifiedProtocol = session.obdProtocol
+                } else {
+                    verifiedProtocol = nil
+                }
+                return await executor.run(
+                    on: channel, deadline: deadline, admission: admission,
+                    isLinkCurrent: { self.vehicleLink == connection.link },
+                    requiredProtocol: verifiedProtocol,
+                    authorization: target.requiresQualification ? connection.authorization : nil
+                )
             }
         } catch OEMTransportError.unsupportedTransport {
             return notStarted(.unsupportedTransport)

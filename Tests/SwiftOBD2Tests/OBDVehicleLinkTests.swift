@@ -161,6 +161,201 @@ final class OBDVehicleLinkPublicationTests: XCTestCase {
         XCTAssertEqual(comm.channel.commands, sent)
     }
 
+    func test29BitOEMRequiresQualificationAndMatchingSelectedProtocolAtServiceEntry() async throws {
+        let batch = try OEM29BitTests.controlBatch()
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        comm.uses29BitCAN = true
+
+        let unqualified = OBDService(comm: comm, connectionType: .bluetooth)
+        _ = try await unqualified.startConnection(preferedProtocol: .protocol7)
+        XCTAssertFalse(unqualified.isManufacturer29BitQualified(on: try XCTUnwrap(unqualified.vehicleLink)))
+        let refused = await unqualified.readManufacturerData(batch)
+        XCTAssertEqual(refused.failure, .unsupportedTransport)
+        XCTAssertEqual(comm.channel.commands, [])
+
+        let qualified = OBDService(comm: comm, connectionType: .bluetooth, qualifyOEMSession: {
+            OEMSessionQualification(session: $0)
+        })
+        _ = try await qualified.startConnection(preferedProtocol: .protocol7)
+        let link = try XCTUnwrap(qualified.vehicleLink)
+        let writesBeforePreflight = comm.sentCommands
+        var channelAcquisitions = 0
+        comm.beforeChannel = { channelAcquisitions += 1 }
+        XCTAssertTrue(qualified.isManufacturer29BitQualified(on: link))
+        XCTAssertFalse(qualified.isManufacturer29BitQualified(
+            on: OBDVehicleLink(id: link.id, vin: link.vin, adapterID: adapterB)
+        ))
+        XCTAssertEqual(comm.sentCommands, writesBeforePreflight)
+        XCTAssertTrue(comm.channel.commands.isEmpty)
+        XCTAssertEqual(channelAcquisitions, 0)
+        comm.channel.script["ATDPN"] = [.lines(["A6"]), .lines(["A7"])]
+        comm.channel.reads["222601"] = .lines(["18DAF1100462260101"])
+        comm.channel.reads["0100"] = .lines(["18DAF110064100BE3FA813"])
+
+        let wrongProtocol = await qualified.readManufacturerData(batch)
+        XCTAssertEqual(wrongProtocol.failure, .unsupportedProtocol)
+        XCTAssertEqual(comm.channel.commands, ["ATDPN"])
+
+        let accepted = await qualified.readManufacturerData(batch)
+        XCTAssertNil(accepted.failure)
+        XCTAssertEqual(accepted.reads.map(\.outcome), [.values([OEMSignalValue(signalID: "CONTROL", value: .number(1))])])
+        XCTAssertEqual(accepted.adapterState, .functional)
+        XCTAssertEqual(comm.channel.commands.filter { $0 == "222601" }.count, 1)
+        XCTAssertFalse(comm.channel.commands.contains("ATSH 7DF"))
+    }
+
+    func test29BitOEMRefuses11BitSessionEvenWithInjectedQualification() async throws {
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        let service = OBDService(comm: comm, connectionType: .bluetooth, qualifyOEMSession: {
+            OEMSessionQualification(session: $0)
+        })
+        _ = try await service.startConnection(preferedProtocol: .protocol6)
+        XCTAssertFalse(service.isManufacturer29BitQualified(on: try XCTUnwrap(service.vehicleLink)))
+        let refused = await service.readManufacturerData(try OEM29BitTests.controlBatch())
+        XCTAssertEqual(refused.failure, .unsupportedProtocol)
+        XCTAssertEqual(comm.channel.commands, [])
+    }
+
+    func test29BitQualificationIsCheckedAgainAfterAcquiringTheChannel() async throws {
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        comm.uses29BitCAN = true
+        let revoked = Counter()
+        let service = OBDService(comm: comm, connectionType: .bluetooth, qualifyOEMSession: { session in
+            revoked.value == 0 ? OEMSessionQualification(session: session) : nil
+        })
+        _ = try await service.startConnection(preferedProtocol: .protocol7)
+        XCTAssertTrue(service.isManufacturer29BitQualified(on: try XCTUnwrap(service.vehicleLink)))
+        comm.beforeChannel = { _ = revoked.increment() }
+
+        let result = await service.readManufacturerData(try OEM29BitTests.controlBatch())
+        XCTAssertEqual(result.failure, .unsupportedTransport)
+        XCTAssertEqual(revoked.value, 1)
+        XCTAssertTrue(comm.channel.commands.isEmpty)
+    }
+
+    func test29BitQualificationDoesNotSurviveReconnectOrPermitWritesToNewEpoch() async throws {
+        let batch = try OEM29BitTests.controlBatch()
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        comm.uses29BitCAN = true
+        let replay = FirstOEMSessionQualification()
+        let service = OBDService(comm: comm, connectionType: .bluetooth, qualifyOEMSession: { replay.qualify($0) })
+        _ = try await service.startConnection(preferedProtocol: .protocol7)
+        let original = try XCTUnwrap(service.vehicleLink)
+        XCTAssertTrue(service.isManufacturer29BitQualified(on: original))
+        comm.channel.script["ATDPN"] = [.lines(["A7"])]
+        comm.channel.reads["0100"] = .lines(["18DAF110064100BE3FA813"])
+        comm.channel.onAnswer = { command in
+            if command == "ATCRA 18DAF110" { comm.advanceEpoch() }
+        }
+        let interrupted = await service.readManufacturerData(batch)
+        XCTAssertEqual(interrupted.failure, .linkLost)
+        XCTAssertEqual(interrupted.adapterState, .unresolved)
+        XCTAssertFalse(comm.channel.commands.contains("222601"))
+        XCTAssertFalse(service.isManufacturer29BitQualified(on: original), "A transport epoch change invalidates the link")
+
+        comm.channel.onAnswer = nil
+        _ = try await service.startConnection(preferedProtocol: .protocol7)
+        let previousWrites = comm.channel.commands
+        let current = try XCTUnwrap(service.vehicleLink)
+        XCTAssertNotEqual(current.id, original.id)
+        XCTAssertFalse(service.isManufacturer29BitQualified(on: original))
+        XCTAssertFalse(service.isManufacturer29BitQualified(on: current), "The qualifier only recognizes the earlier session")
+        let staleQualification = await service.readManufacturerData(batch)
+        XCTAssertEqual(staleQualification.failure, .unsupportedTransport)
+        XCTAssertEqual(comm.channel.commands, previousWrites)
+    }
+
+    func testBMWPreflightIsSideEffectFreeAndMeasuredQualificationIsRequiredUnderLease() async throws {
+        let batch = try OEMBMWExtendedTests.batch()
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        let baseline = OBDService(comm: comm, connectionType: .bluetooth)
+        _ = try await baseline.startConnection(preferedProtocol: .protocol6)
+        XCTAssertFalse(baseline.isManufacturerBMWExtendedQualified(on: try XCTUnwrap(baseline.vehicleLink)))
+        let unavailable = await baseline.readManufacturerData(batch)
+        XCTAssertEqual(unavailable.failure, .unsupportedTransport)
+        XCTAssertTrue(comm.channel.commands.isEmpty)
+
+        let revoked = Counter()
+        let service = OBDService(comm: comm, connectionType: .bluetooth, qualifyOEMSession: { session in
+            guard session.target == .qualifiedBMWExtended, revoked.value == 0 else { return nil }
+            return OEMSessionQualification(session: session)
+        })
+        _ = try await service.startConnection(preferedProtocol: .protocol6)
+        let link = try XCTUnwrap(service.vehicleLink)
+        let writes = comm.sentCommands
+        comm.beforeChannel = { _ = revoked.increment() }
+        XCTAssertTrue(service.isManufacturerBMWExtendedQualified(on: link))
+        XCTAssertFalse(service.isManufacturer29BitQualified(on: link))
+        XCTAssertFalse(service.isManufacturerBMWExtendedQualified(on: OBDVehicleLink(id: UUID(), vin: nil, adapterID: adapterA)))
+        XCTAssertEqual(comm.sentCommands, writes)
+        XCTAssertEqual(revoked.value, 0)
+        let result = await service.readManufacturerData(batch)
+        XCTAssertEqual(result.failure, .unsupportedTransport)
+        XCTAssertEqual(revoked.value, 1)
+        XCTAssertTrue(comm.channel.commands.isEmpty)
+    }
+
+    func testBMWBatchDiscardsReplyOnEpochChangeAndCannotUseOldQualificationAfterTransfer() async throws {
+        let batch = try OEMBMWExtendedTests.batch()
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        let replay = FirstOEMSessionQualification()
+        let service = OBDService(comm: comm, connectionType: .bluetooth, qualifyOEMSession: { replay.qualify($0) })
+        _ = try await service.startConnection(preferedProtocol: .protocol6)
+        let original = try XCTUnwrap(service.vehicleLink)
+        XCTAssertTrue(service.isManufacturerBMWExtendedQualified(on: original))
+        comm.channel.script["ATDPN"] = [.lines(["A6"])]
+        comm.channel.reads["224300"] = .lines(["612F1056243000BCB"])
+        comm.channel.onAnswer = { command in
+            if command == "224300" { comm.advanceEpoch() }
+        }
+
+        let revoked = await service.readManufacturerData(batch)
+        XCTAssertEqual(revoked.failure, .linkLost)
+        XCTAssertEqual(revoked.reads.map(\.outcome), [.notAttempted(.linkLost)])
+        XCTAssertEqual(revoked.adapterState, .unresolved)
+        XCTAssertTrue(comm.channel.markedRequiringStrictRecovery)
+        XCTAssertFalse(comm.channel.commands.contains("0100"))
+        XCTAssertFalse(service.isManufacturerBMWExtendedQualified(on: original))
+
+        comm.channel.onAnswer = nil
+        comm.script(vin: vinB, peripheral: adapterA)
+        _ = try await service.startConnection(preferedProtocol: .protocol6)
+        let transferred = try XCTUnwrap(service.vehicleLink)
+        let writes = comm.channel.commands
+        XCTAssertNotEqual(transferred.id, original.id)
+        XCTAssertFalse(service.isManufacturerBMWExtendedQualified(on: transferred))
+        let stale = await service.readManufacturerData(batch)
+        XCTAssertEqual(stale.failure, .unsupportedTransport)
+        XCTAssertEqual(comm.channel.commands, writes)
+    }
+
+    func testUnqualified29BitOEMLeavesStandardPIDReadsAvailable() async throws {
+        let comm = OEMLinkScriptedComm()
+        comm.script(vin: vinA, peripheral: adapterA)
+        comm.uses29BitCAN = true
+        let service = OBDService(comm: comm, connectionType: .bluetooth)
+        _ = try await service.startConnection(preferedProtocol: .protocol7)
+        let link = try XCTUnwrap(service.vehicleLink)
+        let writesBeforePreflight = comm.sentCommands
+
+        XCTAssertFalse(service.isManufacturer29BitQualified(on: link))
+        XCTAssertEqual(comm.sentCommands, writesBeforePreflight)
+        let refused = await service.readManufacturerData(try OEM29BitTests.controlBatch())
+        XCTAssertEqual(refused.failure, .unsupportedTransport)
+        XCTAssertTrue(comm.channel.commands.isEmpty)
+
+        let rpm = OBDCommand.mode1(.rpm)
+        let readings = try await service.requestPIDs([rpm], unit: .metric, retries: 1)
+        XCTAssertEqual(readings[rpm]?.value, 800)
+        XCTAssertEqual(service.vehicleLink, link)
+    }
+
     func testOEMRechecksItsOriginalLinkAfterAcquiringTheChannel() async throws {
         let comm = OEMLinkScriptedComm()
         comm.script(vin: vinA, peripheral: adapterA)
@@ -604,6 +799,18 @@ class LinkScriptedComm: CommProtocol {
     }
 }
 
+private final class FirstOEMSessionQualification: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first: OEMSessionQualification?
+
+    func qualify(_ session: OEMQualifiedSession) -> OEMSessionQualification? {
+        lock.withLock {
+            if first == nil { first = OEMSessionQualification(session: session) }
+            return first
+        }
+    }
+}
+
 private final class OEMLinkScriptedComm: LinkScriptedComm {
     let channel = ScriptedOEMChannel()
     var uses29BitCAN = false
@@ -611,6 +818,7 @@ private final class OEMLinkScriptedComm: LinkScriptedComm {
 
     override func sendCommand(_ command: String, retries: Int) async throws -> [String] {
         if uses29BitCAN, command == "0100" { return ["18DAF110064100BE3FA813"] }
+        if uses29BitCAN, command == "010C" { return ["18DAF11004410C0C80"] }
         if uses29BitCAN, command == "0902" { return ["NO DATA"] }
         return try await super.sendCommand(command, retries: retries)
     }

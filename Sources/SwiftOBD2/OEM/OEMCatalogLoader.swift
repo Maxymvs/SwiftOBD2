@@ -56,7 +56,9 @@ extension OEMCatalog {
 }
 
 enum OEMCatalogLoader {
-    static let commandKeys: Set<String> = ["id", "module", "did", "freq", "fcm1", "evidence", "replyLengths", "signals"]
+    static let commandKeys: Set<String> = [
+        "id", "module", "service", "pid", "did", "freq", "fcm1", "evidence", "replyLengths", "signals",
+    ]
     static let signalKeys: Set<String> = ["id", "name", "path", "fmt", "description", "suggestedMetric"]
     static let formatKeys: Set<String> = [
         "bix", "len", "blsb", "sign", "mul", "div", "add", "min", "max", "unit", "nullmin", "nullmax", "map",
@@ -102,11 +104,25 @@ enum OEMCatalogLoader {
             }
         }
 
+        let make = try vehicleFields.requiredString("make")
+        let model = try vehicleFields.requiredString("model")
+        let modelYear = try vehicleFields.requiredInt("modelYear")
+        if modules.contains(where: { $0.target == .qualifiedBMWExtended }) {
+            guard modules.count == 1, modules.first?.id == "engine",
+                  id == "bmw-m2-2024", make == "BMW", model == "M2", modelYear == 2024,
+                  source.repository == "OBDb/BMW-M2",
+                  source.commit.range(of: #"\A[0-9a-f]{40}\z"#, options: .regularExpression) != nil,
+                  source.url == "https://github.com/\(source.repository)/tree/\(source.commit)",
+                  source.signalset == "signalsets/v3/default.json",
+                  source.support == "tests/test_cases/2024/command_support.yaml" else {
+                throw OEMCatalogError.malformed("vehicle \(id): unsupported qualified BMW profile")
+            }
+        }
         return OEMCatalogVehicle(
             id: id,
-            make: try vehicleFields.requiredString("make"),
-            model: try vehicleFields.requiredString("model"),
-            modelYear: try vehicleFields.requiredInt("modelYear"),
+            make: make,
+            model: model,
+            modelYear: modelYear,
             source: source,
             modules: modules,
             commands: commands
@@ -149,6 +165,21 @@ enum OEMCatalogLoader {
                 throw OEMCatalogError.malformed("\(fields.context): 11-bit ids")
             }
             return .standard11Bit(request: UInt16(request), response: UInt16(response))
+        case "standard29Bit":
+            try fields.allowOnly(["kind", "request", "response"])
+            let request = try fields.requiredString("request")
+            let response = try fields.requiredString("response")
+            guard request == request.uppercased(), response == response.uppercased(),
+                  let requestID = hex(request, digits: 8), let responseID = hex(response, digits: 8),
+                  requestID <= 0x1FFF_FFFF, responseID <= 0x1FFF_FFFF
+            else {
+                throw OEMCatalogError.malformed("\(fields.context): 29-bit ids")
+            }
+            let target = OEMTarget.standard29Bit(request: UInt32(requestID), response: UInt32(responseID))
+            guard target == OEMRequestPolicy.honda29Bit else {
+                throw OEMCatalogError.malformed("\(fields.context): unsupported 29-bit address pair")
+            }
+            return target
         case "bmwExtended":
             try fields.allowOnly(["kind", "address", "request", "response"])
             guard let address = hex(try fields.requiredString("address"), digits: 2) else {
@@ -163,6 +194,14 @@ enum OEMCatalogLoader {
                 throw OEMCatalogError.malformed("\(fields.context): BMW ids don't match the address")
             }
             return target
+        case "qualifiedBMWExtended":
+            try fields.allowOnly(["kind", "address", "request", "response"])
+            guard try fields.requiredString("address") == "12",
+                  try fields.requiredString("request") == "6F1",
+                  try fields.requiredString("response") == "612" else {
+                throw OEMCatalogError.malformed("\(fields.context): unsupported qualified BMW address pair")
+            }
+            return .qualifiedBMWExtended
         default:
             throw OEMCatalogError.malformed("\(fields.context): unknown target kind")
         }
@@ -193,13 +232,13 @@ enum OEMCatalogLoader {
 
         let id = try fields.rejectingString("id")
         let moduleID = try fields.rejectingString("module")
-        let didText = try fields.rejectingString("did")
-        guard let didValue = hex(didText, digits: 4) else { throw Rejected(reason: .invalidDataIdentifier) }
-        let dataIdentifier = UInt16(didValue)
-        guard !OEMRequestPolicy.deniedDataIdentifiers.contains(dataIdentifier) else {
-            throw Rejected(reason: .deniedDataIdentifier)
+        let request = try self.request(fields)
+        guard let module = modules.first(where: { $0.id == moduleID }) else {
+            throw Rejected(reason: .unknownModule)
         }
-        guard modules.contains(where: { $0.id == moduleID }) else { throw Rejected(reason: .unknownModule) }
+        if case .service21 = request, !OEMRequestPolicy.allowsTarget(module.target, for: request) {
+            throw Rejected(reason: .invalidField("module"))
+        }
 
         guard let frequency = fields.number("freq"), frequency > 0, frequency.isFinite else {
             throw Rejected(reason: .invalidField("freq"))
@@ -210,6 +249,9 @@ enum OEMCatalogLoader {
         } else if let value = fields.bool("fcm1") {
             usesFlowControl = value
         } else {
+            throw Rejected(reason: .invalidField("fcm1"))
+        }
+        if module.target.is29Bit, usesFlowControl {
             throw Rejected(reason: .invalidField("fcm1"))
         }
         guard let evidence = OEMEvidence(rawValue: try fields.rejectingString("evidence")) else {
@@ -225,6 +267,16 @@ enum OEMCatalogLoader {
                 replyLengths.append(length)
             }
         }
+        if case .service21 = request {
+            // Classic ISO-TP has a 12-bit length, including the two-byte positive echo.
+            guard !replyLengths.isEmpty, replyLengths.allSatisfy({ (1...4093).contains($0) }) else {
+                throw Rejected(reason: .invalidField("replyLengths"))
+            }
+        }
+
+        if module.target.is29Bit, !OEMRequestPolicy.has29BitReplyEvidence(replyLengths) {
+            throw Rejected(reason: .invalidField("replyLengths"))
+        }
 
         guard let signalEntries = object["signals"] as? [Any] else { throw Rejected(reason: .noSignals) }
         guard !signalEntries.isEmpty else { throw Rejected(reason: .noSignals) }
@@ -235,16 +287,52 @@ enum OEMCatalogLoader {
             signals.append(signal)
         }
 
-        return OEMCatalogCommand(
+        let command = OEMCatalogCommand(
             id: id,
             moduleID: moduleID,
-            dataIdentifier: dataIdentifier,
+            request: request,
             frequency: frequency,
             usesFlowControl: usesFlowControl,
             evidence: evidence,
             replyLengths: replyLengths,
             signals: signals
         )
+        if module.target == .qualifiedBMWExtended {
+            do {
+                try OEMRequestPolicy.validateBMWEngineRead(command)
+            } catch OEMPolicyViolation.unsupportedFlowControl {
+                throw Rejected(reason: .invalidField("fcm1"))
+            } catch OEMPolicyViolation.missingReplyLengthEvidence {
+                throw Rejected(reason: .invalidField("replyLengths"))
+            } catch OEMPolicyViolation.targetNotAllowed {
+                throw Rejected(reason: .deniedDataIdentifier)
+            } catch {
+                throw Rejected(reason: .invalidField("command"))
+            }
+        }
+        return command
+    }
+
+    private static func request(_ fields: OEMJSONObject) throws -> OEMReadRequest {
+        let service = fields.object["service"] == nil ? "22" : try fields.rejectingString("service")
+        switch service {
+        case "21":
+            guard fields.object["did"] == nil else { throw Rejected(reason: .invalidField("did")) }
+            let pidText = try fields.rejectingString("pid")
+            guard let pid = hex(pidText, digits: 2) else { throw Rejected(reason: .invalidField("pid")) }
+            return .service21(pid: UInt8(pid))
+        case "22":
+            guard fields.object["pid"] == nil else { throw Rejected(reason: .invalidField("pid")) }
+            let didText = try fields.rejectingString("did")
+            guard let did = hex(didText, digits: 4) else { throw Rejected(reason: .invalidDataIdentifier) }
+            let identifier = UInt16(did)
+            guard !OEMRequestPolicy.deniedDataIdentifiers.contains(identifier) else {
+                throw Rejected(reason: .deniedDataIdentifier)
+            }
+            return .service22(did: identifier)
+        default:
+            throw Rejected(reason: .invalidField("service"))
+        }
     }
 
     private static func signal(_ entry: Any) throws -> OEMCatalogSignal {

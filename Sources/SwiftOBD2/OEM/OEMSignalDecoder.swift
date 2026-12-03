@@ -2,7 +2,7 @@
 //  OEMSignalDecoder.swift
 //  SwiftOBD2
 //
-//  Decodes one catalog signal out of a Mode 22 payload. The semantics match OBDb's reference
+//  Decodes one catalog signal out of a manufacturer reply payload. The semantics match OBDb's reference
 //  decoder (`Scaling.decode_value` / `Enumeration.decode_value`) exactly, so OBDb's own test
 //  cases work as golden tests, with one deliberate difference: a signal whose bits run past the
 //  payload is an error here, for enumerations too (the reference zero-fills those).

@@ -1,0 +1,251 @@
+{
+  "catalog": {
+    "attribution": "OBDb contributors (https://github.com/OBDb)",
+    "changes": "Three pinned Toyota and Lexus OBDb recordings selected independently for MAX-376 Service 21 transport replay.",
+    "formatVersion": 1,
+    "license": "CC BY-SA 4.0",
+    "licenseURL": "https://creativecommons.org/licenses/by-sa/4.0/",
+    "vehicles": [
+      {
+        "commands": [
+          {
+            "evidence": "catalog",
+            "fcm1": false,
+            "freq": 1,
+            "id": "7E0.7E8.2131",
+            "module": "engine",
+            "pid": "31",
+            "replyLengths": [
+              4
+            ],
+            "service": "21",
+            "signals": [
+              {
+                "fmt": {
+                  "div": 512,
+                  "len": 16,
+                  "max": 639.9,
+                  "mul": 5,
+                  "unit": "degrees"
+                },
+                "id": "RAV4_VALVEMATIC_CURRENT",
+                "name": "Valvematic current angle",
+                "path": "Engine"
+              }
+            ]
+          }
+        ],
+        "id": "toyota-rav4-2017",
+        "make": "Toyota",
+        "model": "RAV4",
+        "modelYear": 2017,
+        "modules": [
+          {
+            "id": "engine",
+            "name": "Engine",
+            "servedByDefault": true,
+            "target": {
+              "kind": "standard11Bit",
+              "request": "7E0",
+              "response": "7E8"
+            }
+          }
+        ],
+        "source": {
+          "commit": "68908be28466c6979750c27bc9b180673db2943d",
+          "repository": "OBDb/Toyota-RAV4",
+          "signalset": "signalsets/v3/default.json",
+          "support": "tests/test_cases/2017/command_support.yaml",
+          "url": "https://github.com/OBDb/Toyota-RAV4/tree/68908be28466c6979750c27bc9b180673db2943d"
+        }
+      },
+      {
+        "commands": [
+          {
+            "evidence": "catalog",
+            "fcm1": false,
+            "freq": 1,
+            "id": "7E0.7E8.2105",
+            "module": "engine",
+            "pid": "05",
+            "replyLengths": [
+              10
+            ],
+            "service": "21",
+            "signals": [
+              {
+                "fmt": {
+                  "add": -40,
+                  "bix": 16,
+                  "div": 10,
+                  "len": 16,
+                  "max": 6513.5,
+                  "min": -40,
+                  "unit": "celsius"
+                },
+                "id": "RX_CATALYST_T_B1S1",
+                "name": "Catalyst temperature B1S1",
+                "path": "Engine"
+              },
+              {
+                "fmt": {
+                  "add": -40,
+                  "bix": 32,
+                  "div": 10,
+                  "len": 16,
+                  "max": 6513.5,
+                  "min": -40,
+                  "unit": "celsius"
+                },
+                "id": "RX_CATALYST_T_B1S2",
+                "name": "Catalyst temperature B1S2",
+                "path": "Engine"
+              }
+            ]
+          }
+        ],
+        "id": "lexus-rx-2013",
+        "make": "Lexus",
+        "model": "RX",
+        "modelYear": 2013,
+        "modules": [
+          {
+            "id": "engine",
+            "name": "Engine",
+            "servedByDefault": true,
+            "target": {
+              "kind": "standard11Bit",
+              "request": "7E0",
+              "response": "7E8"
+            }
+          }
+        ],
+        "source": {
+          "commit": "6d8e3a9b87e78eb3b9eb98870e11573d8130d4d1",
+          "repository": "OBDb/Lexus-RX",
+          "signalset": "signalsets/v3/default.json",
+          "support": "tests/test_cases/2013/command_support.yaml",
+          "url": "https://github.com/OBDb/Lexus-RX/tree/6d8e3a9b87e78eb3b9eb98870e11573d8130d4d1"
+        }
+      },
+      {
+        "commands": [
+          {
+            "evidence": "catalog",
+            "fcm1": false,
+            "freq": 5,
+            "id": "7E1.7E9.2182",
+            "module": "transmission",
+            "pid": "82",
+            "replyLengths": [
+              2
+            ],
+            "service": "21",
+            "signals": [
+              {
+                "fmt": {
+                  "add": -40,
+                  "div": 256,
+                  "len": 16,
+                  "max": 215.996,
+                  "min": -40,
+                  "unit": "celsius"
+                },
+                "id": "IS_ATF_T_V_10_7E1",
+                "name": "Transmission fluid temperature, variant 10",
+                "path": "Transmission"
+              }
+            ]
+          }
+        ],
+        "id": "lexus-is-2013",
+        "make": "Lexus",
+        "model": "IS",
+        "modelYear": 2013,
+        "modules": [
+          {
+            "id": "transmission",
+            "name": "Transmission",
+            "servedByDefault": true,
+            "target": {
+              "kind": "standard11Bit",
+              "request": "7E1",
+              "response": "7E9"
+            }
+          }
+        ],
+        "source": {
+          "commit": "745b118247986cb91e9289abf0d9a62b2e8010f2",
+          "repository": "OBDb/Lexus-IS",
+          "signalset": "signalsets/v3/default.json",
+          "support": "tests/test_cases/2013/command_support.yaml",
+          "url": "https://github.com/OBDb/Lexus-IS/tree/745b118247986cb91e9289abf0d9a62b2e8010f2"
+        }
+      }
+    ]
+  },
+  "formatVersion": 1,
+  "shapes": [
+    "keys=add,bix,div,len,max,min,unit len=16 sign=False blsb=False bit=0 frames=many",
+    "keys=add,div,len,max,min,unit len=16 sign=False blsb=False bit=0 frames=one",
+    "keys=div,len,max,mul,unit len=16 sign=False blsb=False bit=0 frames=one"
+  ],
+  "vehicles": [
+    {
+      "cases": [
+        {
+          "command": "7E0.7E8.2131",
+          "expected": {
+            "RAV4_VALVEMATIC_CURRENT": 295.625
+          },
+          "response": [
+            "7E806613176409407"
+          ],
+          "shapes": [
+            "keys=div,len,max,mul,unit len=16 sign=False blsb=False bit=0 frames=one"
+          ],
+          "source": "tests/test_cases/2017/commands/7E0.7E8.2131.yaml"
+        }
+      ],
+      "id": "toyota-rav4-2017"
+    },
+    {
+      "cases": [
+        {
+          "command": "7E0.7E8.2105",
+          "expected": {
+            "RX_CATALYST_T_B1S1": 600.9,
+            "RX_CATALYST_T_B1S2": 600.9
+          },
+          "response": [
+            "7E8100C61054DED1909",
+            "7E82119091456145600"
+          ],
+          "shapes": [
+            "keys=add,bix,div,len,max,min,unit len=16 sign=False blsb=False bit=0 frames=many"
+          ],
+          "source": "tests/test_cases/2013/commands/7E0.7E8.2105.yaml"
+        }
+      ],
+      "id": "lexus-rx-2013"
+    },
+    {
+      "cases": [
+        {
+          "command": "7E1.7E9.2182",
+          "expected": {
+            "IS_ATF_T_V_10_7E1": 89.375
+          },
+          "response": [
+            "7E90461828160"
+          ],
+          "shapes": [
+            "keys=add,div,len,max,min,unit len=16 sign=False blsb=False bit=0 frames=one"
+          ],
+          "source": "tests/test_cases/2013/commands/7E1.7E9.2182.yaml"
+        }
+      ],
+      "id": "lexus-is-2013"
+    }
+  ]
+}

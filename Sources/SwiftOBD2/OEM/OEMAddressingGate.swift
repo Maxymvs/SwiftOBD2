@@ -54,8 +54,10 @@ public enum OEMAddressingGateError: Error, Equatable {
 /// - J1939 (`A`) and the user CAN protocols (`B`, `C`) admit nothing: J1939 doesn't speak
 ///   OBD-II, and B/C have a user-set id width and no parser in this package, so no shape can be
 ///   tied to them.
-/// - With no evidence (the automatic and preferred-protocol flows, which probe right after
-///   `ATSP0`), any one of the complete shapes opens it.
+/// - After an unresolved qualified batch, recovery requires a confirmed protocol and a whole,
+///   unmixed prompt. The discovery probe after `ATSP0` can run but cannot open the gate before
+///   `ATDPN` confirms the protocol. A different protocol may be proven after reset.
+/// - For other batches, the existing probe accepts any complete shape without protocol evidence.
 final class OEMAddressingGate: @unchecked Sendable {
     /// Process-wide: the adapter stays misconfigured whichever transport object talks to it next.
     static let shared = OEMAddressingGate()
@@ -92,6 +94,8 @@ final class OEMAddressingGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var phases: [UUID: Phase] = [:]
+    /// A failed qualified-route restore requires strict recovery even across a link change.
+    private var strictRecoveryPeripherals: Set<UUID> = []
 
     func phase(of peripheral: UUID) -> Phase? {
         lock.withLock { phases[peripheral] }
@@ -101,9 +105,25 @@ final class OEMAddressingGate: @unchecked Sendable {
         phase(of: peripheral) != nil
     }
 
+    func requiresStrictRecovery(_ peripheral: UUID) -> Bool {
+        lock.withLock { strictRecoveryPeripherals.contains(peripheral) }
+    }
+
     /// Arms the gate for `peripheral`. Re-arming an adapter that is mid-recovery starts it over.
-    func markUnresolved(_ peripheral: UUID) {
-        lock.withLock { phases[peripheral] = .needsReset }
+    func markUnresolved(_ peripheral: UUID, requiringStrictRecovery: Bool = false) {
+        lock.withLock {
+            phases[peripheral] = .needsReset
+            if requiringStrictRecovery { strictRecoveryPeripherals.insert(peripheral) }
+        }
+    }
+
+    /// A new BLE link inherits the unresolved adapter state and needs its own reset and proof.
+    func restartStrictRecovery(_ peripheral: UUID) {
+        lock.withLock {
+            if strictRecoveryPeripherals.contains(peripheral) {
+                phases[peripheral] = .needsReset
+            }
+        }
     }
 
     /// Throws unless `command` may be sent to `peripheral` right now.
@@ -115,16 +135,29 @@ final class OEMAddressingGate: @unchecked Sendable {
     }
 
     /// Call with the command mutex held, after `check` passed and immediately before the
-    /// physical write. Writing `ATZ` to an unresolved adapter starts a fresh recovery phase:
-    /// every acknowledgement and all protocol evidence so far are forgotten, and only the answer
-    /// to this reset can move it forward. Does nothing for any other command, or for an adapter
-    /// that isn't unresolved.
+    /// physical write. A reset starts recovery over. In strict recovery, replacing a setup
+    /// command or protocol query invalidates its earlier evidence even if the new write times out.
     func noteWillSend(_ command: String, peripheral: UUID) {
-        guard Self.compacted(command) == Self.reset else { return }
+        let compact = Self.compacted(command)
         lock.withLock {
-            if phases[peripheral] != nil {
+            guard let phase = phases[peripheral] else { return }
+            if compact == Self.reset {
                 phases[peripheral] = .needsReset
+                return
             }
+            guard strictRecoveryPeripherals.contains(peripheral),
+                  case .reinitializing(var acknowledged, var evidence) = phase else { return }
+            if Self.isProtocolSelection(compact) {
+                acknowledged = acknowledged.filter { !Self.isProtocolSelection($0) }
+                evidence = nil
+            } else if compact == Self.describeProtocolNumber {
+                evidence = nil
+            } else if Self.requiredInitialization.contains(compact) {
+                acknowledged.remove(compact)
+            } else {
+                return
+            }
+            phases[peripheral] = .reinitializing(acknowledged: acknowledged, protocolEvidence: evidence)
         }
     }
 
@@ -134,37 +167,55 @@ final class OEMAddressingGate: @unchecked Sendable {
         let compact = Self.compacted(command)
         lock.withLock {
             guard let phase = phases[peripheral] else { return }
+            let strict = strictRecoveryPeripherals.contains(peripheral)
             if compact == Self.reset {
                 // Any reset starts the recovery over; only a banner moves it forward.
-                phases[peripheral] = Self.isResetBanner(lines) ? .reinitializing(acknowledged: []) : .needsReset
+                let verified = strict ? Self.isCompleteResetBanner(lines) : Self.isResetBanner(lines)
+                phases[peripheral] = verified ? .reinitializing(acknowledged: []) : .needsReset
                 return
             }
             guard case .reinitializing(var acknowledged, var evidence) = phase else { return }
             if compact == Self.functionalProbe {
-                if Self.isInitializationComplete(acknowledged),
-                   OEMReply.isPositiveSupportedPIDsAnswer(lines, shapes: Self.admittedShapes(evidence)) {
+                guard Self.isInitializationComplete(acknowledged) else { return }
+                let verified = strict
+                    ? evidence.map { OEMReply.isVerifiedSupportedPIDsAnswer(lines, protocol: $0) } == true
+                    : OEMReply.isPositiveSupportedPIDsAnswer(lines, shapes: Self.admittedShapes(evidence))
+                if verified {
                     phases[peripheral] = nil
+                    strictRecoveryPeripherals.remove(peripheral)
                 }
                 return
             }
             if compact == Self.describeProtocolNumber {
-                if let reported = Self.reportedProtocol(lines) {
+                guard let reported = Self.reportedProtocol(lines) else { return }
+                if strict {
+                    guard Self.isInitializationComplete(acknowledged) else { return }
+                    let selected = acknowledged.first(where: Self.isProtocolSelection).flatMap(Self.selectedProtocol)
+                    // A protocol query can identify automatic selection. It cannot authorize
+                    // another family when a fixed selection and the reported number disagree.
+                    evidence = selected == nil || selected == reported ? reported : nil
+                } else {
                     evidence = reported
-                    phases[peripheral] = .reinitializing(acknowledged: acknowledged, protocolEvidence: evidence)
                 }
-            } else if Self.isInitializationCommand(compact), OEMBatchExecutor.isOK(lines) {
-                acknowledged.insert(compact)
+            } else if Self.isInitializationCommand(compact), OEMBatchExecutor.isOK(lines, strict: strict) {
                 if Self.isProtocolSelection(compact) {
+                    if strict { acknowledged = acknowledged.filter { !Self.isProtocolSelection($0) } }
                     evidence = Self.selectedProtocol(compact)
                 }
-                phases[peripheral] = .reinitializing(acknowledged: acknowledged, protocolEvidence: evidence)
+                acknowledged.insert(compact)
+            } else {
+                return
             }
+            phases[peripheral] = .reinitializing(acknowledged: acknowledged, protocolEvidence: evidence)
         }
     }
 
     /// Forgets every adapter. Tests only: production never opens the gate without a recovery.
     func resetForTesting() {
-        lock.withLock { phases.removeAll() }
+        lock.withLock {
+            phases.removeAll()
+            strictRecoveryPeripherals.removeAll()
+        }
     }
 
     // MARK: The recovery vocabulary
@@ -247,6 +298,12 @@ final class OEMAddressingGate: @unchecked Sendable {
     /// fresh phase (`noteWillSend`), so only the answer to that reset counts.
     static func isResetBanner(_ lines: [String]) -> Bool {
         lines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("ELM327") }
+    }
+
+    static func isCompleteResetBanner(_ lines: [String]) -> Bool {
+        // The exchange already removed at most one leading echo of ATZ. In particular, an
+        // ATI echo must not get dropped by the adapter identity validator here.
+        lines.count == 1 && BLEELMResponseValidator.isAdapterIdentification(lines)
     }
 
     private static func compacted(_ command: String) -> String {

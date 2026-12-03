@@ -193,6 +193,11 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     /// addressing. Consulted in `sendCommandLocked`, so with the command mutex held.
     let oemAddressingGate = OEMAddressingGate.shared
 
+    var requiresStrictAddressingRecovery: Bool {
+        guard let peripheral = adapterConnection.peripheralID else { return false }
+        return oemAddressingGate.requiresStrictRecovery(peripheral)
+    }
+
     private var cancellables = Set<AnyCancellable>()
     
     deinit {
@@ -1272,8 +1277,10 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     /// to re-initialization) is logged without content. The hold then ends when the addressing
     /// gate opens (`BLECommandExchange.noteAnswered`).
     private func applyRedactionForNewLink() {
+        let peripheral = peripheralManager.connectedPeripheral?.identifier
+        if let peripheral { oemAddressingGate.restartStrictRecovery(peripheral) }
         Self.applyRedaction(
-            forLinkTo: peripheralManager.connectedPeripheral?.identifier,
+            forLinkTo: peripheral,
             gate: oemAddressingGate,
             wireLog: messageProcessor.wireLog
         )
@@ -1521,14 +1528,16 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         deadline: TimeInterval? = nil,
         expectedPeripheralID: UUID? = nil,
         logPolicy: OBDWireLogPolicy = .full,
-        authorization: OBDWriteAuthorization? = nil
+        authorization: OBDWriteAuthorization? = nil,
+        requiresWholePrompt: Bool = false
     ) async throws -> [String] {
         try await commandExchange.send(
             command,
             retries: retries,
             responseTimeout: responseTimeout,
             deadline: deadline,
-            policy: logPolicy
+            policy: logPolicy,
+            requiresWholePrompt: requiresWholePrompt
         ) {
             try commandTarget(expectedPeripheralID: expectedPeripheralID, authorization: authorization)
         }
@@ -1705,7 +1714,8 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         }
         // Captured once: the gate is bound to the adapter this batch runs on, whatever happens
         // to the connection afterwards.
-        guard let peripheralID = peripheralManager.connectedPeripheral?.identifier else {
+        let connection = adapterConnection
+        guard let peripheralID = connection.peripheralID, connection.attempt == compatibilityAttempt else {
             throw BLEManagerError.missingPeripheralOrCharacteristic
         }
         guard !oemAddressingGate.isUnresolved(peripheralID) else {
@@ -1714,7 +1724,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
 
         let wireLog = messageProcessor.wireLog
         wireLog.holdRedaction()
-        let channel = BLEExclusiveCommandChannel(manager: self, attempt: compatibilityAttempt, peripheralID: peripheralID)
+        let channel = BLEExclusiveCommandChannel(manager: self, connection: connection, peripheralID: peripheralID)
         let result: T
         do {
             result = try await body(channel)
@@ -1739,65 +1749,70 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     fileprivate func sendExclusiveLocked(
         _ command: String,
         deadline: TimeInterval,
-        attempt: UInt64,
-        peripheralID: UUID
+        connection: OBDAdapterConnectionSnapshot,
+        peripheralID: UUID,
+        authorization: OBDWriteAuthorization?,
+        requiresWholePrompt: Bool
     ) async throws -> [String] {
-        guard isCurrentCompatibilityAttempt(attempt) else {
-            throw BLEMessageProcessorError.staleRequestToken
-        }
+        // The writer's captured BLE session fences the physical connection. The caller's
+        // first-write gate also fences the published vehicle link for setup and physical reads.
+        let bound = OBDWriteAuthorization(
+            check: {
+                try self.checkExclusiveConnection(connection)
+                try authorization?.check()
+            },
+            whileAuthorized: authorization?.whileAuthorized ?? { try $0() }
+        )
+        try bound.check()
         do {
-            return try await sendCommandLocked(
+            let lines = try await sendCommandLocked(
                 command,
                 retries: 1,
                 deadline: deadline,
                 expectedPeripheralID: peripheralID,
-                logPolicy: .redacted
+                logPolicy: .redacted,
+                authorization: bound,
+                requiresWholePrompt: requiresWholePrompt
             )
+            try bound.check()
+            return lines
         } catch {
-            if Self.optionalCommandFailure(for: error) != nil {
+            if Self.optionalCommandFailure(for: error) != nil, let attempt = connection.attempt {
                 publishCommandFailure(error, attempt: attempt)
             }
             throw error
         }
     }
 
-    /// One more prompt-terminated answer on the exclusive channel, without writing. See
-    /// `BLECommandExchange.listen`.
-    fileprivate func listenExclusiveLocked(
-        deadline: TimeInterval,
-        attempt: UInt64,
-        peripheralID: UUID
-    ) async throws -> [String] {
-        guard isCurrentCompatibilityAttempt(attempt) else {
-            throw BLEMessageProcessorError.staleRequestToken
-        }
-        guard peripheralManager.connectedPeripheral?.identifier == peripheralID else {
-            throw BLEManagerError.peripheralNotConnected
-        }
-        return try await commandExchange.listen(deadline: deadline, policy: .redacted)
+    fileprivate func checkExclusiveConnection(_ connection: OBDAdapterConnectionSnapshot) throws {
+        guard adapterConnection == connection else { throw BLEMessageProcessorError.staleRequestToken }
     }
 
-    /// Proves the stream in sync on the exclusive channel. See `BLECommandExchange.resynchronize`.
+    /// One more prompt-terminated answer on the exclusive channel, without writing.
+    fileprivate func listenExclusiveLocked(
+        deadline: TimeInterval,
+        connection: OBDAdapterConnectionSnapshot
+    ) async throws -> [String] {
+        try checkExclusiveConnection(connection)
+        let lines = try await commandExchange.listen(deadline: deadline, policy: .redacted)
+        try checkExclusiveConnection(connection)
+        return lines
+    }
+
+    /// Proves the stream in sync on the exclusive channel.
     fileprivate func resynchronizeExclusiveLocked(
         deadline: TimeInterval,
-        attempt: UInt64,
+        connection: OBDAdapterConnectionSnapshot,
         peripheralID: UUID
     ) async throws -> Bool {
-        guard isCurrentCompatibilityAttempt(attempt) else {
-            throw BLEMessageProcessorError.staleRequestToken
-        }
-        guard let peripheral = peripheralManager.connectedPeripheral, peripheral.identifier == peripheralID else {
-            throw BLEManagerError.peripheralNotConnected
-        }
-        let handler: BLECharacteristicHandler = characteristicHandler
-        // Probes are bound to the write session current now, like commands.
-        guard let session = handler.currentWriteSession(for: peripheral) else {
-            throw BLEManagerError.missingPeripheralOrCharacteristic
-        }
-        let target = BLECommandExchange.Target(peripheralID: peripheralID) { command, deadlineAt in
-            try await handler.writeCommand(command, to: peripheral, session: session, deadlineAt: deadlineAt)
-        }
-        return try await commandExchange.resynchronize(deadline: deadline, policy: .redacted, target: target) == .synchronized
+        try checkExclusiveConnection(connection)
+        let target = try commandTarget(
+            expectedPeripheralID: peripheralID,
+            authorization: OBDWriteAuthorization(check: { try self.checkExclusiveConnection(connection) })
+        )
+        let outcome = try await commandExchange.resynchronize(deadline: deadline, policy: .redacted, target: target)
+        try checkExclusiveConnection(connection)
+        return outcome == .synchronized
     }
 
     /// See `OEMCommandChannel.requireResynchronization`.
@@ -1806,8 +1821,8 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     }
 
     /// Arms the addressing gate for the adapter the batch ran on.
-    fileprivate func markOEMAddressingUnresolved(peripheralID: UUID) {
-        oemAddressingGate.markUnresolved(peripheralID)
+    fileprivate func markOEMAddressingUnresolved(peripheralID: UUID, requiringStrictRecovery: Bool) {
+        oemAddressingGate.markUnresolved(peripheralID, requiringStrictRecovery: requiringStrictRecovery)
     }
 
     func scanForPeripherals() async throws {
@@ -2039,16 +2054,17 @@ extension BLEManager: CBCentralManagerDelegate {
 /// while that call holds the mutex: once closed, every send fails as a stale link.
 private final class BLEExclusiveCommandChannel: OEMCommandChannel {
     private let manager: BLEManager
-    private let attempt: UInt64
+    private let connection: OBDAdapterConnectionSnapshot
     /// The adapter the batch runs on, captured when the channel opened.
     let peripheralID: UUID
     private let lock = NSLock()
     private var closed = false
     private var unresolved = false
+    private var wholePrompts = false
 
-    init(manager: BLEManager, attempt: UInt64, peripheralID: UUID) {
+    init(manager: BLEManager, connection: OBDAdapterConnectionSnapshot, peripheralID: UUID) {
         self.manager = manager
-        self.attempt = attempt
+        self.connection = connection
         self.peripheralID = peripheralID
     }
 
@@ -2060,31 +2076,51 @@ private final class BLEExclusiveCommandChannel: OEMCommandChannel {
         lock.withLock { unresolved }
     }
 
-    func send(_ command: String, deadline: TimeInterval) async throws -> [String] {
+    func send(_ command: String, deadline: TimeInterval, requiresWholePrompt: Bool) async throws -> [String] {
+        try await sendLocked(command, deadline: deadline, authorization: nil, requiresWholePrompt: requiresWholePrompt)
+    }
+
+    func send(_ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization) async throws -> [String] {
+        try await sendLocked(command, deadline: deadline, authorization: authorization)
+    }
+
+    private func sendLocked(
+        _ command: String, deadline: TimeInterval, authorization: OBDWriteAuthorization?,
+        requiresWholePrompt: Bool = false
+    ) async throws -> [String] {
         guard !lock.withLock({ closed }) else { throw BLEMessageProcessorError.staleRequestToken }
-        return try await manager.sendExclusiveLocked(command, deadline: deadline, attempt: attempt, peripheralID: peripheralID)
+        return try await manager.sendExclusiveLocked(
+            command, deadline: deadline, connection: connection, peripheralID: peripheralID,
+            authorization: authorization, requiresWholePrompt: requiresWholePrompt || lock.withLock { wholePrompts }
+        )
     }
 
     func listen(deadline: TimeInterval) async throws -> [String] {
         guard !lock.withLock({ closed }) else { throw BLEMessageProcessorError.staleRequestToken }
-        return try await manager.listenExclusiveLocked(deadline: deadline, attempt: attempt, peripheralID: peripheralID)
+        return try await manager.listenExclusiveLocked(deadline: deadline, connection: connection)
     }
 
     func resynchronize(deadline: TimeInterval) async throws -> Bool {
         guard !lock.withLock({ closed }) else { throw BLEMessageProcessorError.staleRequestToken }
-        return try await manager.resynchronizeExclusiveLocked(deadline: deadline, attempt: attempt, peripheralID: peripheralID)
+        return try await manager.resynchronizeExclusiveLocked(
+            deadline: deadline, connection: connection, peripheralID: peripheralID
+        )
     }
 
     func requireResynchronization() {
-        guard !lock.withLock({ closed }) else { return }
+        guard !lock.withLock({ closed }), (try? manager.checkExclusiveConnection(connection)) != nil else { return }
         manager.requireStreamResynchronization()
+    }
+
+    func requireWholePrompts() {
+        lock.withLock { wholePrompts = true }
     }
 
     /// Fails closed: marks the captured adapter even if the channel was already closed or a newer
     /// connection attempt has started meanwhile.
-    func markAddressingUnresolved() {
+    func markAddressingUnresolved(requiringStrictRecovery: Bool) {
         lock.withLock { unresolved = true }
-        manager.markOEMAddressingUnresolved(peripheralID: peripheralID)
+        manager.markOEMAddressingUnresolved(peripheralID: peripheralID, requiringStrictRecovery: requiringStrictRecovery)
     }
 }
 

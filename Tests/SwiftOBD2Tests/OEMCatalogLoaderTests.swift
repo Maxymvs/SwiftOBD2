@@ -73,6 +73,7 @@ final class OEMCatalogLoaderTests: XCTestCase {
         let catalog = try load(Self.catalogJSON(commands: [Self.validCommand()]))
         XCTAssertTrue(catalog.rejectedCommands.isEmpty)
         let command = try XCTUnwrap(catalog.vehicles.first?.commands.first)
+        XCTAssertEqual(command.request, .service22(did: 0x1234))
         XCTAssertEqual(command.dataIdentifier, 0x1234)
         XCTAssertEqual(command.evidence, .catalog)
         XCTAssertFalse(command.usesFlowControl)
@@ -86,6 +87,71 @@ final class OEMCatalogLoaderTests: XCTestCase {
         XCTAssertEqual(format.minimum, 0)
         XCTAssertNil(format.nullMinimum)
         XCTAssertNil(format.enumeration)
+    }
+
+    func testService21RequiresItsOwnOneByteIdentifierAndRecordedPayloadLengths() throws {
+        var command = Self.validCommand()
+        command.removeValue(forKey: "did")
+        command["service"] = "21"
+        command["pid"] = "0a"
+        let catalog = try load(Self.catalogJSON(commands: [command]))
+        XCTAssertTrue(catalog.rejectedCommands.isEmpty)
+        let loaded = try XCTUnwrap(catalog.vehicles[0].commands.first)
+        XCTAssertEqual(loaded.request, .service21(pid: 0x0A))
+        XCTAssertEqual(loaded.request.identifierHex, "0A")
+        XCTAssertEqual(loaded.replyLengths, [1])
+
+        for pid in [nil, "A", "000A", "F190", " 0A", "0G", 10, NSNull()] as [Any?] {
+            var invalid = command
+            invalid["pid"] = pid
+            XCTAssertEqual(try rejection(invalid), .invalidField("pid"))
+        }
+        for lengths in [nil, [], [0], [4094]] as [[Int]?] {
+            var invalid = command
+            invalid["replyLengths"] = lengths
+            XCTAssertEqual(try rejection(invalid), .invalidField("replyLengths"))
+        }
+        var invalid = command
+        invalid["did"] = "000A"
+        XCTAssertEqual(try rejection(invalid), .invalidField("did"))
+        invalid = command
+        for service in [21, "0x21", "09", "10", "2E", "31", NSNull()] as [Any] {
+            invalid["service"] = service
+            XCTAssertEqual(try rejection(invalid), .invalidField("service"))
+        }
+        invalid = command
+        invalid.removeValue(forKey: "service")
+        XCTAssertEqual(try rejection(invalid), .invalidField("pid"))
+    }
+
+    func testService21OnlyLoadsOnTheTwoPhysicalStandardPairs() throws {
+        var command = Self.validCommand()
+        command.removeValue(forKey: "did")
+        command["service"] = "21"
+        command["pid"] = "05"
+        let unsupportedTargets = [
+            ["kind": "standard11Bit", "request": "7DF", "response": "7E8"],
+            ["kind": "standard11Bit", "request": "7E0", "response": "7E9"],
+            ["kind": "standard11Bit", "request": "7E2", "response": "7EA"],
+            ["kind": "bmwExtended", "address": "12", "request": "6F1", "response": "612"],
+            ["kind": "bmwExtended", "address": "18", "request": "6F1", "response": "618"],
+        ]
+        for target in unsupportedTargets {
+            var module = Self.engineModule
+            module["target"] = target
+            let catalog = try load(Self.catalogJSON(commands: [command], modules: [module]))
+            XCTAssertTrue(catalog.vehicles[0].commands.isEmpty)
+            XCTAssertEqual(catalog.rejectedCommands.map(\.reason), [.invalidField("module")])
+        }
+    }
+
+    func testExplicitService22UsesTheLegacySchemaAndVINDenial() throws {
+        var command = Self.validCommand()
+        command["service"] = "22"
+        let catalog = try load(Self.catalogJSON(commands: [command]))
+        XCTAssertEqual(catalog.vehicles[0].commands.first?.request, .service22(did: 0x1234))
+        command["did"] = "F190"
+        XCTAssertEqual(try rejection(command), .deniedDataIdentifier)
     }
 
     func testEveryFormatFieldIsRead() throws {
@@ -286,6 +352,7 @@ final class OEMCatalogLoaderTests: XCTestCase {
             XCTAssertFalse(vehicle.commands.isEmpty, vehicle.id)
             for command in vehicle.commands {
                 let module = try XCTUnwrap(vehicle.module(id: command.moduleID), command.id)
+                XCTAssertEqual(command.request, .service22(did: command.dataIdentifier), command.id)
                 XCTAssertNoThrow(
                     try OEMRequestPolicy.validate(target: module.target, dataIdentifiers: [command.dataIdentifier]),
                     command.id

@@ -4,9 +4,11 @@
 //
 //  Every adapter command the OEM path can send, in one table, so the vocabulary is auditable.
 //
-//  Only configurations proven on real cars are here (oem-data-parity-plan §9, §13):
-//  - VW engine/transmission: `ATSH 7E0`/`7E1` with the adapter's automatic flow control;
+//  The same addressing configurations are used for all supported manufacturer reads:
+//  - Standard physical CAN: `ATSH 7E0`/`7E1` with the adapter's automatic flow control;
 //    restore `ATSH 7DF`.
+//  - Normal fixed 29-bit CAN: `ATSH 18DA10F1` with an exact receive filter and automatic
+//    ISO-TP flow control; restore `ATAR` and `ATSH 18DB33F1`.
 //  - BMW: extended addressing with explicit flow control that carries the module address;
 //    restore `ATFCSM 0`, `ATAR`, bare `ATCEA`, `ATSH 7DF`.
 //  Then a functional `0100` proves the adapter is back on normal addressing.
@@ -24,9 +26,12 @@
 import Foundation
 
 enum OEMAdapterCommand {
-    /// The functional header every other request in the app assumes.
+    /// Functional addresses for the respective ISO 15765-4 protocol families.
     static let functionalHeader = "ATSH 7DF"
-    /// The only vehicle request besides `22 <DID>`: proof that functional addressing works again.
+    static let functionalHeader29Bit = "ATSH 18DB33F1"
+    static let enableCANFormatting = "ATCAF1"
+    static let enableCANFlowControl = "ATCFC1"
+    /// Proof that functional addressing works again after a batch of manufacturer requests.
     static let verificationRequest = "0100"
 
     static func header(_ id: UInt16) -> String { "ATSH " + hex3(id) }
@@ -48,17 +53,34 @@ enum OEMAdapterCommand {
         switch target {
         case let .standard11Bit(request, _):
             return [header(request)]
-        case let .bmwExtended(address):
-            let tester = 0x600 | UInt16(OEMTarget.bmwTesterAddress)
+        case let .standard29Bit(request, response):
+            // Establish ISO-TP formatting and adapter-managed flow control before addressing
+            // the engine. Leave these defaults in place for ordinary OBD-II after restore.
             return [
-                extendedAddress(address),
-                header(tester),
-                receiveAddress(target.responseID),
-                flowControlHeader(tester),
-                flowControlData(address: address),
-                flowControlUserDefined,
+                enableCANFormatting,
+                enableCANFlowControl,
+                flowControlAutomatic,
+                extendedAddressOff,
+                header29Bit(request),
+                "ATCRA " + hex8(response),
             ]
+        case let .bmwExtended(address):
+            return bmwSetup(address: address, response: UInt16(target.responseID))
+        case .qualifiedBMWExtended:
+            return bmwSetup(address: OEMTarget.bmwEngineAddress, response: UInt16(target.responseID))
         }
+    }
+
+    private static func bmwSetup(address: UInt8, response: UInt16) -> [String] {
+        let tester = 0x600 | UInt16(OEMTarget.bmwTesterAddress)
+        return [
+            extendedAddress(address),
+            header(tester),
+            receiveAddress(response),
+            flowControlHeader(tester),
+            flowControlData(address: address),
+            flowControlUserDefined,
+        ]
     }
 
     /// Commands that undo `setup(for:)`, ending with the functional header. Each must answer
@@ -67,7 +89,9 @@ enum OEMAdapterCommand {
         switch target {
         case .standard11Bit:
             return [functionalHeader]
-        case .bmwExtended:
+        case .standard29Bit:
+            return [automaticReceive, functionalHeader29Bit]
+        case .bmwExtended, .qualifiedBMWExtended:
             return [flowControlAutomatic, automaticReceive, extendedAddressOff, functionalHeader]
         }
     }
@@ -101,7 +125,7 @@ enum OEMAdapterCommand {
     /// `A6`, `6`. One or two characters, so never a frame (a frame starts with a 3-digit id).
     ///
     /// A bare `A` is refused: it could be protocol A or a truncated `A6`, and this path only
-    /// runs on protocols 6 and 8 anyway. Unproven is the safe reading.
+    /// runs on ISO 15765-4 CAN. Unproven is the safe reading.
     static func isProtocolNumberAnswer(_ lines: [String]) -> Bool {
         guard let answer = singleLine(lines), answer != "A" else { return false }
         let digits = answer.hasPrefix("A") && answer.count == 2 ? answer.dropFirst() : Substring(answer)
@@ -115,6 +139,8 @@ enum OEMAdapterCommand {
         return answer.count == 1 ? answer[0] : nil
     }
 
+    private static func header29Bit(_ value: UInt32) -> String { "ATSH " + hex8(value) }
+    private static func hex8(_ value: UInt32) -> String { String(format: "%08X", value) }
     private static func hex3(_ value: UInt16) -> String { String(format: "%03X", value) }
     private static func hex2(_ value: UInt8) -> String { String(format: "%02X", value) }
 }

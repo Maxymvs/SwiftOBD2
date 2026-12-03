@@ -26,6 +26,19 @@ final class ProtocolDetectionTests: XCTestCase {
         XCTAssertEqual(info.obdProtocol, .protocol6)
     }
 
+    func testNormalSetupAcceptsTheCloneAndDemoProtocolNumberConvention() async throws {
+        let scripted = DetectionScriptedComm(responses: [
+            "ATSP0": ["OK"],
+            "0100": ["7E8064100BE3FA813"],
+            "ATDPN": ["06"],
+        ])
+        for comm: CommProtocol in [scripted, MOCKComm()] {
+            let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: nil)
+            XCTAssertEqual(info.obdProtocol, .protocol6)
+        }
+        XCTAssertFalse(scripted.sentCommands.contains("ATSP6"), "automatic setup recovered the reported protocol")
+    }
+
     func testCANNegativeResponseTo0100FailsWithoutManualSweep() async {
         // 7F 01 11 = serviceNotSupported for Mode 01: the bus is up, legacy OBD-II is not.
         let comm = DetectionScriptedComm(responses: [
