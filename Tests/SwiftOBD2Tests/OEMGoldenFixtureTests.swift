@@ -62,27 +62,27 @@ final class OEMGoldenFixtureTests: XCTestCase {
 
     /// Every golden value outside its signal's range, computed **without** the Swift decoder by
     /// `Fixtures/OEM/golden_refusals.py` (an independent re-implementation of OBDb's format that
-    /// also reproduces all 1,708 of OBDb's recorded values). Regenerate with
+    /// also reproduces all 1,683 of OBDb's recorded values). Regenerate with
     /// `python3 -I Tests/SwiftOBD2Tests/Fixtures/OEM/golden_refusals.py Tests/SwiftOBD2Tests/Fixtures/OEM`
     /// and paste its output here. Production must refuse exactly these and deliver the rest.
     private let expectedRefusals: [ExpectedRefusal] = [
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 255, command: "7E0.7E8.22121C", signal: "TIGUAN_AIR_FILLING", raw: 6019, value: 141.073322, minimum: 0, maximum: 100),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 466, command: "7E0.7E8.2216EE", signal: "TIGUAN_BOOST_P_ACTUATOR_CMD", raw: 13107, value: 159.9947687688, minimum: -399.993, maximum: 100),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 577, command: "7E0.7E8.2239FC", signal: "TIGUAN_BYPASS_VLV_HIGH_P_ACT", raw: 8194, value: 100.0244140625, minimum: -400, maximum: 100),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 706, command: "7E1.7E9.221062", signal: "TIGUAN_PQ35_CLUTCH_1_FRICTION_VALUE_CORRECTION_FACTOR", raw: 1024, value: 100.00384, minimum: 0, maximum: 100),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 859, command: "7E1.7E9.22385A", signal: "TIGUAN_MQB_DQ250_ACUTAL_POS_GEAR_POSER_B", raw: -246, value: -2.46, minimum: 0, maximum: 327.67),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 860, command: "7E1.7E9.22385A", signal: "TIGUAN_MQB_DQ250_ACUTAL_POS_GEAR_POSER_B", raw: -6, value: -0.06, minimum: 0, maximum: 327.67),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 862, command: "7E1.7E9.223862", signal: "TIGUAN_MQB_DQ250_ACUTAL_POS_GEAR_POSER_C", raw: -1, value: -0.01, minimum: 0, maximum: 327.67),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 866, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 10240, value: 10240.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 867, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 17920, value: 17920.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 868, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 20480, value: 20480.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 869, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 46080, value: 46080.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 870, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 29185, value: 29185.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 871, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 47105, value: 47105.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 872, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 40450, value: 40450.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "vw-tiguan-2020", caseIndex: 873, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 54275, value: 54275.0, minimum: 0, maximum: 7000),
-        .init(vehicle: "bmw-x3-2019", caseIndex: 563, command: "6F1.612.225896|e=12,fc=1", signal: "X3_EGT_BEHIND_CAT", raw: 2231, value: -50.04999999999998, minimum: -40, maximum: 1200),
-        .init(vehicle: "bmw-x3-2019", caseIndex: 643, command: "6F1.612.225927|e=12,fc=1,f=2018-", signal: "X3_ELEC_WASTEGATE_POS", raw: 255, value: 99.609375, minimum: 0, maximum: 99.6),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 253, command: "7E0.7E8.22121C", signal: "TIGUAN_AIR_FILLING", raw: 6019, value: 141.073322, minimum: 0, maximum: 100),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 456, command: "7E0.7E8.2216EE", signal: "TIGUAN_BOOST_P_ACTUATOR_CMD", raw: 13107, value: 159.9947687688, minimum: -399.993, maximum: 100),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 567, command: "7E0.7E8.2239FC", signal: "TIGUAN_BYPASS_VLV_HIGH_P_ACT", raw: 8194, value: 100.0244140625, minimum: -400, maximum: 100),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 696, command: "7E1.7E9.221062", signal: "TIGUAN_PQ35_CLUTCH_1_FRICTION_VALUE_CORRECTION_FACTOR", raw: 1024, value: 100.00384, minimum: 0, maximum: 100),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 847, command: "7E1.7E9.22385A", signal: "TIGUAN_MQB_DQ250_ACUTAL_POS_GEAR_POSER_B", raw: -246, value: -2.46, minimum: 0, maximum: 327.67),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 848, command: "7E1.7E9.22385A", signal: "TIGUAN_MQB_DQ250_ACUTAL_POS_GEAR_POSER_B", raw: -6, value: -0.06, minimum: 0, maximum: 327.67),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 850, command: "7E1.7E9.223862", signal: "TIGUAN_MQB_DQ250_ACUTAL_POS_GEAR_POSER_C", raw: -1, value: -0.01, minimum: 0, maximum: 327.67),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 854, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 10240, value: 10240.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 855, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 17920, value: 17920.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 856, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 20480, value: 20480.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 857, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 46080, value: 46080.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 858, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 29185, value: 29185.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 859, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 47105, value: 47105.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 860, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 40450, value: 40450.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "vw-tiguan-2020", caseIndex: 861, command: "7E1.7E9.223871", signal: "TIGUAN_MQB_DQ250_SPECIFIED_IDLE_RPM", raw: 54275, value: 54275.0, minimum: 0, maximum: 7000),
+        .init(vehicle: "bmw-x3-2019", caseIndex: 553, command: "6F1.612.225896|e=12,fc=1", signal: "X3_EGT_BEHIND_CAT", raw: 2231, value: -50.04999999999998, minimum: -40, maximum: 1200),
+        .init(vehicle: "bmw-x3-2019", caseIndex: 633, command: "6F1.612.225927|e=12,fc=1,f=2018-", signal: "X3_ELEC_WASTEGATE_POS", raw: 255, value: 99.609375, minimum: 0, maximum: 99.6),
     ]
 
     /// OBDb's reference clamps a value outside `[min, max]` to the nearest edge and reports the
@@ -184,8 +184,8 @@ final class OEMGoldenFixtureTests: XCTestCase {
             XCTAssertGreaterThan(delivered, 0, vehicle.id)
         }
         XCTAssertEqual(totalDelivered + totalRefused, totalExpected)
-        XCTAssertEqual(totalExpected, 1708)
-        XCTAssertEqual(totalDelivered, 1691)
+        XCTAssertEqual(totalExpected, 1683)
+        XCTAssertEqual(totalDelivered, 1666)
         XCTAssertEqual(totalRefused, 17)
         print(
             "OEM golden totals: \(totalExpected) expected values, \(totalDelivered) delivered, "
