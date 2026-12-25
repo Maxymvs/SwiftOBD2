@@ -376,14 +376,50 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         elm327.commManager.bluetoothState
     }
 
-    /// Start scanning for BLE peripherals (uses BLEManager's CBCentralManager)
+    // The picker and reconnect share one central. A superseded lookup must
+    // not end a newer scan, and the picker must keep receiving RSSI updates.
+    private let scanLock = NSLock()
+    private var pickerScanning = false
+    private var reconnectScan: (id: UUID, background: Bool)?
+
     public func startPeripheralScanning() {
-        elm327.commManager.startPeripheralScanning()
+        scanLock.withLock {
+            pickerScanning = true
+            elm327.commManager.startPeripheralScanning()
+        }
     }
 
-    /// Stop scanning for BLE peripherals
     public func stopPeripheralScanning() {
-        elm327.commManager.stopPeripheralScanning()
+        scanLock.withLock {
+            pickerScanning = false
+            if let reconnectScan {
+                startSavedScan(background: reconnectScan.background)
+            } else {
+                elm327.commManager.stopPeripheralScanning()
+            }
+        }
+    }
+
+    public func startReconnectScan(id: UUID, background: Bool) {
+        scanLock.withLock {
+            reconnectScan = (id, background)
+            if !pickerScanning { startSavedScan(background: background) }
+        }
+    }
+
+    public func stopReconnectScan(id: UUID) {
+        scanLock.withLock {
+            guard reconnectScan?.id == id else { return }
+            reconnectScan = nil
+            if !pickerScanning { elm327.commManager.stopPeripheralScanning() }
+        }
+    }
+
+    private func startSavedScan(background: Bool) {
+        // Background CoreBluetooth scans need explicit service UUIDs. A
+        // foreground scan can also find adapters that omit them from advertisements.
+        let services = BLEAdapterRegistry.standard.serviceUUIDs.map { CBUUID(string: $0) }
+        currentBLEManager?.startScanning(background ? services : nil)
     }
 
     /// Retrieve a peripheral by UUID from iOS cache (same CBCentralManager that will connect)
@@ -407,7 +443,9 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         set { elm327.commManager.autoReconnectEnabled = newValue }
     }
 
-    /// Last connected peripheral UUID for auto-reconnect
+    /// Physical link identity, independent of the preferred reconnect target.
+    public var activePeripheralID: UUID? { elm327.commManager.adapterConnection.peripheralID }
+
     public var lastConnectedPeripheralUUID: UUID? {
         get { elm327.commManager.lastConnectedPeripheralUUID }
         set { elm327.commManager.lastConnectedPeripheralUUID = newValue }
@@ -1067,7 +1105,9 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         guard manager.currentCompatibilityAttemptToken == activeManagerAttempt else { return }
 
         let currentReport = manager.currentCompatibilityReport
-        if currentReport?.failure != nil {
+        if let detail = error as? AdapterSetupFailure {
+            manager.recordSetupFailure(detail, expectedAttempt: activeManagerAttempt)
+        } else if currentReport?.failure != nil {
             // The manager may already know this was an unsupported GATT
             // layout, subscription failure, write failure, or disconnect.
             // Preserve that transport evidence instead of relabeling it as

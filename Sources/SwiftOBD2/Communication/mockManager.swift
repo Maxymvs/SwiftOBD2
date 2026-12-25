@@ -45,6 +45,11 @@ class MOCKComm: CommProtocol {
     var connectionStatePublisher: Published<ConnectionState>.Publisher { $connectionState }
     var obdDelegate: OBDServiceDelegate?
 
+    // Simulator services use this transport even for .bluetooth. Retain
+    // the host's preferences without pretending to connect a peripheral.
+    var autoReconnectEnabled = false
+    var lastConnectedPeripheralUUID: UUID?
+
     var ecuSettings: MockECUSettings = .init()
 
     func sendCommand(_ command: String, retries: Int = 3) async throws -> [String] {

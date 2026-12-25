@@ -67,6 +67,36 @@ enum BLECompatibilityResetPolicy {
     }
 }
 
+/// Only fixed setup commands and bounded outcomes can cross the diagnostics boundary.
+public struct AdapterSetupFailure: LocalizedError, Codable, Equatable, Sendable {
+    public enum Command: String, Codable, CaseIterable, Sendable {
+        case reset = "ATZ"
+        case echo = "ATE0"
+        case lineFeeds = "ATL0"
+        case spaces = "ATS0"
+        case headers = "ATH1"
+        case automaticProtocol = "ATSP0"
+    }
+
+    public enum Reason: String, Codable, Sendable {
+        case unexpectedReply = "Unexpected reply"
+        case noData = "No data"
+        case timeout = "Timed out"
+        case write = "Write failed"
+        case disconnected = "Disconnected"
+        case transport = "Communication interrupted"
+    }
+
+    public let command: Command
+    public let reason: Reason
+    public let elapsedMilliseconds: Int
+    public let attempt: Int
+
+    public var errorDescription: String? {
+        "\(command.rawValue) setup failed (\(reason.rawValue), attempt \(attempt), \(elapsedMilliseconds) ms)"
+    }
+}
+
 /// Latest compatibility attempt exposed to the host app. This is a value
 /// snapshot: callers cannot mutate it and it contains no device or vehicle ID.
 public struct BLECompatibilityReport: Codable, Equatable, Sendable {
@@ -76,6 +106,7 @@ public struct BLECompatibilityReport: Codable, Equatable, Sendable {
     public let stage: BLECompatibilityStage
     public let subscription: BLESubscriptionStatus
     public let failure: BLECompatibilityFailure?
+    public let setupFailure: AdapterSetupFailure?
     public let capturedAt: Date
 
     public init(
@@ -85,6 +116,7 @@ public struct BLECompatibilityReport: Codable, Equatable, Sendable {
         stage: BLECompatibilityStage,
         subscription: BLESubscriptionStatus,
         failure: BLECompatibilityFailure?,
+        setupFailure: AdapterSetupFailure? = nil,
         capturedAt: Date = Date()
     ) {
         self.profileID = profileID
@@ -93,6 +125,7 @@ public struct BLECompatibilityReport: Codable, Equatable, Sendable {
         self.stage = stage
         self.subscription = subscription
         self.failure = failure
+        self.setupFailure = setupFailure
         self.capturedAt = capturedAt
     }
 }
@@ -103,6 +136,7 @@ extension BLECompatibilityReport {
         stage: BLECompatibilityStage,
         subscription: BLESubscriptionStatus,
         failure: BLECompatibilityFailure? = nil,
+        setupFailure: AdapterSetupFailure? = nil,
         capturedAt: Date = Date()
     ) {
         self.init(
@@ -112,6 +146,7 @@ extension BLECompatibilityReport {
             stage: stage,
             subscription: subscription,
             failure: failure,
+            setupFailure: setupFailure,
             capturedAt: capturedAt
         )
     }
