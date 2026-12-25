@@ -62,7 +62,7 @@ final class OEMGoldenFixtureTests: XCTestCase {
 
     /// Every golden value outside its signal's range, computed **without** the Swift decoder by
     /// `Fixtures/OEM/golden_refusals.py` (an independent re-implementation of OBDb's format that
-    /// also reproduces all 1,693 of OBDb's recorded values). Regenerate with
+    /// also reproduces all 1,683 of OBDb's recorded values). Regenerate with
     /// `python3 -I Tests/SwiftOBD2Tests/Fixtures/OEM/golden_refusals.py Tests/SwiftOBD2Tests/Fixtures/OEM`
     /// and paste its output here. Production must refuse exactly these and deliver the rest.
     private let expectedRefusals: [ExpectedRefusal] = [
