@@ -119,8 +119,31 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     public weak var obdDelegate: OBDServiceDelegate?
 
     // MARK: - Auto-Reconnect Properties
-    var autoReconnectEnabled: Bool = false
-    var lastConnectedPeripheralUUID: UUID?
+    private var reconnectEnabled = false
+    private var reconnectTarget: UUID?
+
+    // App preferences and the central's callbacks run on different queues.
+    // Invalidate delayed work even if the same adapter is enabled again.
+    var autoReconnectEnabled: Bool {
+        get { compatibilityLock.withLock { reconnectEnabled } }
+        set {
+            compatibilityLock.withLock {
+                reconnectEnabled = newValue
+                if !newValue { reconnectTask?.cancel() }
+            }
+        }
+    }
+
+    var lastConnectedPeripheralUUID: UUID? {
+        get { compatibilityLock.withLock { reconnectTarget } }
+        set {
+            compatibilityLock.withLock {
+                if reconnectTarget != newValue { reconnectTask?.cancel() }
+                reconnectTarget = newValue
+            }
+        }
+    }
+
     private var reconnectAttempts: Int = 0
     private let maxReconnectAttempts: Int = 5
     private var reconnectTask: Task<Void, Never>?
@@ -537,6 +560,21 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             failure: .vehicleECUUnavailable,
             attempt: attempt
         )
+    }
+
+    /// Keep the original transport cause if the command already published one.
+    func recordSetupFailure(_ detail: AdapterSetupFailure, expectedAttempt attempt: UInt64) {
+        compatibilityLock.withLock {
+            guard activeCompatibilityAttempt == attempt, compatibilityAttemptFence.isCurrent(attempt),
+                  let current = compatibilityReportStorage else { return }
+            let report = BLECompatibilityReport(
+                profileID: current.profileID, profileVersion: current.profileVersion, source: current.source,
+                stage: .failed, subscription: current.subscription,
+                failure: current.failure ?? .adapterConfigurationRejected, setupFailure: detail
+            )
+            compatibilityReportStorage = report
+            compatibilitySubject.send(report)
+        }
     }
 
     func recordFailure(
@@ -1847,33 +1885,31 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
 
     // MARK: - Auto-Reconnect
 
-    /// Schedule an auto-reconnect with exponential backoff
+    static func shouldResumeRetry(
+        scheduledAttempt: UInt64, currentAttempt: UInt64, scheduledID: UUID, target: UUID?, enabled: Bool
+    ) -> Bool {
+        enabled && scheduledID == target && scheduledAttempt == currentAttempt
+    }
+
+    /// Called with compatibilityLock held by didDisconnect. A delayed retry
+    /// can only start on the still-current attempt and for its original target.
     private func scheduleAutoReconnect(peripheralUUID: UUID) {
         reconnectTask?.cancel()
+        let owner = activeCompatibilityAttempt
+        let delay = min(pow(2.0, Double(reconnectAttempts)), 16.0)
+        reconnectAttempts += 1
         reconnectTask = Task { [weak self] in
-            guard let self = self else { return }
-            // Exponential backoff: 1s, 2s, 4s, 8s, 16s
-            let delay = min(pow(2.0, Double(self.reconnectAttempts)), 16.0)
-            self.reconnectAttempts += 1
-            obdInfo("Auto-reconnect: waiting \(delay)s before attempt \(self.reconnectAttempts)", category: .bluetooth)
-
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            guard self.autoReconnectEnabled else {
-                obdInfo("Auto-reconnect disabled during wait, aborting", category: .bluetooth)
-                return
-            }
-            guard self.centralManager.state == .poweredOn else {
-                obdInfo("Auto-reconnect skipped because Bluetooth is not powered on", category: .bluetooth)
-                return
-            }
-
-            // Try to retrieve peripheral from iOS cache
-            if let peripheral = self.centralManager.retrievePeripherals(withIdentifiers: [peripheralUUID]).first {
-                obdInfo("Auto-reconnect: found peripheral in cache, connecting...", category: .bluetooth)
+            guard let self else { return }
+            self.compatibilityLock.withLock {
+                guard !Task.isCancelled,
+                      Self.shouldResumeRetry(scheduledAttempt: owner, currentAttempt: self.activeCompatibilityAttempt,
+                                             scheduledID: peripheralUUID, target: self.reconnectTarget,
+                                             enabled: self.reconnectEnabled),
+                      self.centralManager.state == .poweredOn,
+                      let peripheral = self.centralManager.retrievePeripherals(withIdentifiers: [peripheralUUID]).first
+                else { return }
                 self.connect(to: peripheral)
-            } else {
-                obdWarning("Auto-reconnect: peripheral not in cache, skipping generic scan", category: .bluetooth)
             }
         }
     }

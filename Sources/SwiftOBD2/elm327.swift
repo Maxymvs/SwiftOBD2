@@ -25,7 +25,6 @@ enum ELM327Error: Error, LocalizedError {
     /// pointless. Not proof of OBDonUDS (SAE J1979-2) — only that legacy OBD-II was refused.
     case unsupportedDiagnosticDialect
     case invalidResponse(message: String)
-    case adapterInitializationFailed
     case ignitionOff
     case invalidProtocol
     case timeout
@@ -40,8 +39,6 @@ enum ELM327Error: Error, LocalizedError {
             return "The vehicle responded but doesn't support standard OBD-II requests."
         case let .invalidResponse(message):
             return "Invalid response received: \(message)"
-        case .adapterInitializationFailed:
-            return "Failed to initialize adapter."
         case .ignitionOff:
             return "Vehicle ignition is off."
         case .invalidProtocol:
@@ -207,21 +204,23 @@ class ELM327 {
             }
             if await testProtocol(protocolToTest) {
                 return protocolToTest
-            } else {
-                logger.warning("Preferred protocol \(protocolToTest.description) failed. Falling back to automatic detection.")
             }
-        } else {
-            do {
-                return try await detectProtocolAutomatically()
-            } catch ELM327Error.unsupportedDiagnosticDialect {
+            try Task.checkCancellation()
+            if protocolToTest.isCAN, Self.containsFrame(lastProbeResponse) {
                 throw ELM327Error.unsupportedDiagnosticDialect
-            } catch {
-                return try await detectProtocolManually()
             }
+            // One automatic negotiation within the caller's connection budget. Never
+            // run the long manual sweep after a preferred-protocol failure.
+            return try await detectProtocolAutomatically()
         }
-
-        logger.error("Failed to detect a compatible OBD protocol.")
-        throw ELM327Error.noProtocolFound
+        do {
+            return try await detectProtocolAutomatically()
+        } catch ELM327Error.unsupportedDiagnosticDialect {
+            throw ELM327Error.unsupportedDiagnosticDialect
+        } catch {
+            try Task.checkCancellation()
+            return try await detectProtocolManually()
+        }
     }
 
     /// Attempts to detect the OBD protocol automatically.
@@ -229,7 +228,7 @@ class ELM327 {
     /// - Throws: Various setup-related errors.
     private func detectProtocolAutomatically() async throws -> PROTOCOL {
         _ = try await okResponse("ATSP0")
-        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
         _ = try await sendCommand("0100")
 
         let obdProtocolNumber = try await sendCommand("ATDPN")
@@ -241,7 +240,12 @@ class ELM327 {
         } else {
             // Keep the normal detection convention used by some clones and the demo adapter
             // (e.g. "06"). Only the strict recovery path treats ATDPN as proof.
-            obdProtocol = obdProtocolNumber.first.flatMap { PROTOCOL(rawValue: String($0.dropFirst())) }
+            let answer = BLECommandExchange.answerLines(to: "ATDPN", from: obdProtocolNumber)
+            if answer.count == 1, answer[0].count == 2, answer[0].hasPrefix("0") {
+                obdProtocol = PROTOCOL(rawValue: String(answer[0].dropFirst()))
+            } else {
+                obdProtocol = OEMAddressingGate.reportedProtocol(answer) ?? nil
+            }
         }
         guard let obdProtocol else {
             throw ELM327Error.invalidResponse(message: "Invalid protocol number (\(OBDReplyLogText.summary(obdProtocolNumber)))")
@@ -310,27 +314,54 @@ class ELM327 {
         try await comm.connectAsync(timeout: timeout, peripheral: peripheral)
     }
 
-    /// Initializes the adapter by sending a series of commands.
-    /// - Parameter setupOrder: A list of commands to send in order.
-    /// - Throws: Various setup-related errors.
+    /// Reset, then acknowledge each idempotent setting. A waking adapter can
+    /// return an empty prompt or a late banner instead of the first acknowledgement.
+    /// Never replay a partial write, a timeout, a lost link or an addressing refusal.
     func adapterInitialization() async throws {
-        //        [.ATZ, .ATD, .ATL0, .ATE0, .ATH1, .ATAT1, .ATRV, .ATDPN]
-        logger.info("Initializing ELM327 adapter...")
-        // Clear stale protocol/response state from previous connection
         resetState()
-        do {
-            _ = try await sendCommand("ATZ") // Reset adapter
-            // ELM327 needs time to complete reset (adapter reboots)
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            _ = try await okResponse("ATE0") // Echo off
-            _ = try await okResponse("ATL0") // Linefeeds off
-            _ = try await okResponse("ATS0") // Spaces off
-            _ = try await okResponse("ATH1") // Headers off
-            _ = try await okResponse("ATSP0") // Set protocol to automatic
-            logger.info("ELM327 adapter initialized successfully.")
-        } catch {
-            logger.error("Adapter initialization failed: \(error.localizedDescription)")
-            throw ELM327Error.adapterInitializationFailed
+        for command in AdapterSetupFailure.Command.allCases {
+            for attempt in 1...2 {
+                try Task.checkCancellation()
+                let start = ProcessInfo.processInfo.systemUptime
+                do {
+                    if command == .reset {
+                        let lines = try await sendCommand(command.rawValue)
+                        let answer = BLECommandExchange.answerLines(to: command.rawValue, from: lines)
+                        guard !answer.isEmpty, !answer.contains(where: {
+                            ["?", "STOPPED", "NO DATA", "ERROR"].contains($0.uppercased())
+                        }) else {
+                            throw ELM327Error.invalidResponse(message: "Reset was not acknowledged")
+                        }
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                    } else {
+                        _ = try await okResponse(command.rawValue)
+                    }
+                    break
+                } catch {
+                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    let reason: AdapterSetupFailure.Reason
+                    switch error {
+                    case BLEManagerError.noData: reason = .noData
+                    case ELM327Error.invalidResponse: reason = .unexpectedReply
+                    default:
+                        switch BLEManager.commandCompatibilityFailure(for: error) {
+                        case .adapterResponseTimedOut: reason = .timeout
+                        case .writeFailed, .writeTimedOut: reason = .write
+                        case .disconnected: reason = .disconnected
+                        default: reason = .transport
+                        }
+                    }
+                    if attempt == 1, reason == .unexpectedReply || reason == .noData {
+                        try await Task.sleep(nanoseconds: 450_000_000)
+                        continue
+                    }
+                    throw AdapterSetupFailure(
+                        command: command, reason: reason,
+                        elapsedMilliseconds: Int((ProcessInfo.processInfo.systemUptime - start) * 1000),
+                        attempt: attempt
+                    )
+                }
+            }
         }
     }
 
