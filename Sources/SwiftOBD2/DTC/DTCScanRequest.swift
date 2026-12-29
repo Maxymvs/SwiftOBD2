@@ -338,11 +338,8 @@ extension ELM327 {
                 statusRead: statusRead
             ).addingSilentModules(expected)
             recordUnsupportedEvidence(for: service, result: result)
-            if dialect == .onUDS, let responders = result.responders {
-                expected.formUnion(responders.addresses.filter { address in
-                    if case .responded? = responders[address] { return true }
-                    return false
-                })
+            if dialect == .onUDS {
+                expected.formUnion(expectedRespondersOnUDS)
             }
             completed[service] = result
         }
@@ -462,6 +459,14 @@ extension ELM327 {
             guard let responders = result.responders else {
                 if let accumulated = Self.answered(merged) { return accumulated }
                 return result
+            }
+            if dialect == .onUDS {
+                // Every later list and scan on this connection expects it, whatever becomes of a
+                // repeat: a module that reported a fault and goes quiet must not leave a clean result.
+                expectRespondersOnUDS(responders.addresses.filter { address in
+                    if case .responded? = responders[address] { return true }
+                    return false
+                })
             }
             // Monotonic per responder: a re-send may only strengthen the evidence, never erase a
             // verified answer an earlier attempt already obtained.

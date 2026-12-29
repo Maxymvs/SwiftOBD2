@@ -104,7 +104,7 @@ final class AdapterSetupRecoveryTests: XCTestCase {
         var first = true
         comm.wire.respond = { command in
             switch command {
-            case "ATSP0", "ATSP6", "ATSP7": return "OK\r>"
+            case "ATSP0": return "OK\r>"
             case "ATDPN": return "A7\r>"
             case "0100":
                 if first {
@@ -117,10 +117,7 @@ final class AdapterSetupRecoveryTests: XCTestCase {
         }
         let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
         XCTAssertEqual(info.obdProtocol, .protocol7)
-        // Between the failed `0100` and the automatic search, the car is asked whether it speaks J1979-2.
-        XCTAssertEqual(Array(comm.wire.written.prefix(9)), [
-            "0100", "ATSP6", "22F810", "ATSP7", "22F810", "ATSP0", "0100", "ATDPN", "0100",
-        ])
+        XCTAssertEqual(Array(comm.wire.written.prefix(5)), ["0100", "ATSP0", "0100", "ATDPN", "0100"])
     }
 
     func testNegativeCANResponseDoesNotStartAnotherProtocolSearch() async throws {
@@ -130,7 +127,7 @@ final class AdapterSetupRecoveryTests: XCTestCase {
             _ = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
             XCTFail("Unexpected success")
         } catch ELM327Error.unsupportedDiagnosticDialect {}
-        // `ATDPN` asks the adapter only; its answer here names no protocol, so both CAN widths are tried.
-        XCTAssertFalse(comm.wire.written.contains("ATSP0"))
+        // Then only the J1979-2 question: here even its protocol commands aren't acknowledged.
+        XCTAssertEqual(comm.wire.written, ["0100", "ATDPN", "ATSP6", "ATSP7"])
     }
 }

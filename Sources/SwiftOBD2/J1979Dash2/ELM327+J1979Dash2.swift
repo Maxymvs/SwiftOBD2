@@ -3,7 +3,7 @@
 //  SwiftOBD2
 //
 //  The J1979-2 conversation: proving the dialect, finding what a car supports, and reading it.
-//  Classic cars never reach this file past the one proof request, and only after `0100` failed.
+//  Classic cars never reach this file past the one proof request, and only after their own detection failed.
 //
 
 import Foundation
@@ -12,79 +12,81 @@ extension ELM327 {
     /// Gap before repeating a request a module was too busy for. ISO 15765-4 asks for 200 ms.
     private static let onUDSBusyDelay: UInt64 = 250_000_000
     private static let onUDSBusyAttempts = 3
-    /// How long the proof request may take. The adapter gives up on a silent bus well within it;
-    /// a classic car whose `0100` failed must still have time left to connect.
+    /// How long the proof request may take. The adapter gives up on a silent bus well within it.
     private static let onUDSProofTimeout: TimeInterval = 1.5
     /// For one protocol, repeats after "busy" and waiting after "pending" included.
     private static let onUDSProofBudget: TimeInterval = 3
 
-    private enum Proof { case proven, notProven, adapterTimedOut }
+    /// For the whole question, choosing protocols included. Nothing more is sent after it, so a
+    /// slow adapter still fails with its classic error inside the time the app allows.
+    private static let onUDSQuestionBudget: TimeInterval = 5
+
+    private enum Proof {
+        case proven
+        /// Nothing on this protocol: the car may be on another one.
+        case silent
+        /// The car answered something else, or the adapter failed: another protocol won't help.
+        case ruledOut
+    }
 
     // MARK: Proof
 
     /// The CAN protocol on which some module answers `22 F8 10` with `62 F8 10 01`, or nil when
-    /// none proves it.
+    /// none proves it. Called only after classic detection has failed.
     ///
     /// ELM adapters search for a protocol with `0100` only, so a car that ignores `0100` needs
     /// the protocol selected here. J1979-2 cars use 500 kbit/s CAN, with 11-bit or 29-bit ids.
-    /// - Parameters:
-    ///   - probed: Protocols already asked in this setup; each is asked once.
-    ///   - busAnswered: Whether the last `0100` brought back a bus frame. The adapter is then
-    ///     already on the car's protocol, and no other one is tried.
-    func detectOnUDS(probed: inout Set<PROTOCOL>, busAnswered: Bool) async throws -> PROTOCOL? {
+    /// Everything goes out as an optional command, so a silent adapter doesn't replace the reason
+    /// the classic connection failed in the compatibility report.
+    /// - Parameter busAnswered: Whether the last `0100` brought back a bus frame. The adapter is
+    ///   then already on the car's protocol, and no other one is tried.
+    /// - Parameter connection: The adapter connection this setup runs on. Once a newer attempt has
+    ///   taken over, nothing more is sent: it could move that attempt to another protocol.
+    func detectOnUDS(busAnswered: Bool, on connection: OBDAdapterConnectionSnapshot) async throws -> PROTOCOL? {
         // While a failed manufacturer batch is being recovered, only `0100` may go out.
         guard !commManager.requiresStrictAddressingRecovery else { return nil }
 
-        if busAnswered, let active = try await activeProtocol() {
-            guard probed.insert(active).inserted, try await provesOnUDS(active) == .proven else { return nil }
-            return active
+        let started = ProcessInfo.processInfo.systemUptime
+        func maySend() -> Bool {
+            commManager.adapterConnection == connection
+                && ProcessInfo.processInfo.systemUptime - started < Self.onUDSQuestionBudget
         }
-        for candidate in [PROTOCOL.protocol6, .protocol7] where probed.insert(candidate).inserted {
-            do {
-                _ = try await okResponse(candidate.cmd)
-            } catch {
-                try Self.rethrowCancellation(error)
-                continue
+        do {
+            if busAnswered, let active = Self.protocolNumber(from: try await commManager.sendOptionalCommand("ATDPN")) {
+                return try await provesOnUDS(active, on: connection, maySend: maySend) == .proven ? active : nil
             }
-            switch try await provesOnUDS(candidate) {
-            case .proven: return candidate
-            case .notProven: continue
-            // The adapter itself didn't answer on a fixed protocol: another one won't help.
-            case .adapterTimedOut: return nil
+            for candidate in [PROTOCOL.protocol6, .protocol7] {
+                guard maySend() else { break }
+                guard try await commManager.sendOptionalCommand(candidate.cmd).contains("OK") else { continue }
+                switch try await provesOnUDS(candidate, on: connection, maySend: maySend) {
+                case .proven: return candidate
+                case .silent: continue
+                case .ruledOut: return nil
+                }
             }
+        } catch {
+            // The adapter or the link failed. The classic error already says what went wrong.
+            try Self.rethrowCancellation(error)
         }
         return nil
     }
 
-    private func activeProtocol() async throws -> PROTOCOL? {
-        do {
-            return Self.protocolNumber(from: try await sendCommand("ATDPN"))
-        } catch {
-            try Self.rethrowCancellation(error)
-            return nil
-        }
-    }
-
-    private func provesOnUDS(_ candidate: PROTOCOL) async throws -> Proof {
+    private func provesOnUDS(_ candidate: PROTOCOL, on connection: OBDAdapterConnectionSnapshot, maySend: () -> Bool) async throws -> Proof {
         let family = DTCProtocolFamily(elmID: candidate.rawValue)
-        guard family.isCAN else { return .notProven }
-        do {
-            let read = try await readOnUDS(
-                .protocolIdentification, family: family,
-                responseTimeout: Self.onUDSProofTimeout, budget: Self.onUDSProofBudget
-            )
-            guard J1979Dash2Reply.provesJ1979Dash2(read) else { return .notProven }
+        guard family.isCAN else { return .ruledOut }
+        let read = try await readOnUDS(
+            .protocolIdentification, family: family,
+            responseTimeout: Self.onUDSProofTimeout, budget: Self.onUDSProofBudget, isOptional: true, maySend: maySend
+        )
+        if J1979Dash2Reply.provesJ1979Dash2(read), commManager.adapterConnection == connection {
             expectRespondersOnUDS(J1979Dash2Reply.provingModules(read))
             return .proven
-        } catch {
-            // Any failure here only means "not proven": classic detection decides what happens next.
-            try Self.rethrowCancellation(error)
-            return DTCTransportDisposition(error: error, linkIsUp: true) == .transportFailure(.requestTimeout)
-                ? .adapterTimedOut : .notProven
         }
+        if case .answered = read { return .ruledOut }
+        return .silent
     }
 
-    private static func rethrowCancellation(_ error: Error) throws {
+    static func rethrowCancellation(_ error: Error) throws {
         if error is CancellationError || Task.isCancelled { throw CancellationError() }
     }
 
@@ -94,13 +96,21 @@ extension ELM327 {
     /// Silence throws the transport's own no-data error.
     func linesOnUDS(
         _ request: J1979Dash2Request, family: DTCProtocolFamily, retries: Int = 1,
-        responseTimeout: TimeInterval? = nil, listenDeadline: TimeInterval = ELM327.dtcPendingListenDeadline
+        responseTimeout: TimeInterval? = nil, listenDeadline: TimeInterval = ELM327.dtcPendingListenDeadline,
+        isOptional: Bool = false
     ) async throws -> [String] {
-        try await commManager.sendCommandTransaction(
+        let awaitsAnswer: @Sendable ([String]) -> Bool = { J1979Dash2Reply.awaitsAnswer($0, for: request, family: family) }
+        if isOptional {
+            return try await commManager.sendOptionalCommandTransaction(
+                request.wire, responseTimeout: responseTimeout,
+                shouldContinueListening: awaitsAnswer, listenDeadline: listenDeadline
+            )
+        }
+        return try await commManager.sendCommandTransaction(
             request.wire,
             retries: retries,
             responseTimeout: responseTimeout,
-            shouldContinueListening: { J1979Dash2Reply.awaitsAnswer($0, for: request, family: family) },
+            shouldContinueListening: awaitsAnswer,
             listenDeadline: listenDeadline
         )
     }
@@ -109,9 +119,11 @@ extension ELM327 {
     /// - Parameter budget: Seconds for the whole exchange, repeats included. A transport counts the
     ///   wait after "pending" from the first answer, so the wait for that answer is taken off
     ///   first; without a `responseTimeout` it comes on top. Nil gives every attempt the usual wait.
+    /// - Parameter maySend: Asked before every send, repeats included.
     func readOnUDS(
         _ request: J1979Dash2Request, family: DTCProtocolFamily? = nil, retries: Int = 1,
-        responseTimeout: TimeInterval? = nil, budget: TimeInterval? = nil
+        responseTimeout: TimeInterval? = nil, budget: TimeInterval? = nil, isOptional: Bool = false,
+        maySend: () -> Bool = { true }
     ) async throws -> J1979Dash2Reply.Read {
         let family = family ?? dtcProtocolFamily
         let started = ProcessInfo.processInfo.systemUptime
@@ -119,11 +131,13 @@ extension ELM327 {
         for attempt in 1 ... Self.onUDSBusyAttempts {
             let left = budget.map { $0 - (ProcessInfo.processInfo.systemUptime - started) }
             if let left, left <= 0 { break }
+            guard maySend() else { break }
             do {
                 let lines = try await linesOnUDS(
                     request, family: family, retries: retries,
                     responseTimeout: responseTimeout.map { min($0, left ?? $0) },
-                    listenDeadline: left.map { max(0, $0 - (responseTimeout ?? 0)) } ?? Self.dtcPendingListenDeadline
+                    listenDeadline: left.map { max(0, $0 - (responseTimeout ?? 0)) } ?? Self.dtcPendingListenDeadline,
+                    isOptional: isOptional
                 )
                 let latest = J1979Dash2Reply.read(lines, for: request, family: family)
                 read = read.updated(with: latest, for: request)

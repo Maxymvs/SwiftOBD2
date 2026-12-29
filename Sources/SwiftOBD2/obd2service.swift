@@ -141,6 +141,10 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         }
     }
 
+    /// True while a connection attempt, having failed as a classic car, asks the car whether it
+    /// speaks J1979-2 and reads what it supports. A caller with a time limit may allow more then.
+    public var isTryingOnUDS: Bool { elm327.isTryingOnUDS }
+
     /// Initiates the connection process to the OBD2 adapter and vehicle.
     ///
     /// - Parameter preferedProtocol: The optional OBD2 protocol to use (if supported).

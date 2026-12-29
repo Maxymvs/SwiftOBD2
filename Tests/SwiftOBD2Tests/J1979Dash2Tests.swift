@@ -20,8 +20,13 @@ final class J1979Dash2Tests: XCTestCase {
 
     func testCarThatIgnores0100IsProvenAndConnects() async throws {
         let comm = ScriptedCar()
-        let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: nil)
+        let sut = ELM327(comm: comm)
+        comm.onSend = { if $0.hasPrefix("22") { XCTAssertTrue(sut.isTryingOnUDS) } else { XCTAssertEqual($0.hasPrefix("ATSP6"), sut.isTryingOnUDS) } }
+        let info = try await sut.setupVehicle(preferredProtocol: .protocol6)
 
+        XCTAssertFalse(sut.isTryingOnUDS)
+        XCTAssertEqual(Array(comm.sent.prefix(5)), ["0100", "ATSP0", "0100", "ATSP6", "22F810"], "Classic detection comes first")
+        XCTAssertEqual(comm.optional, ["ATSP6", "22F810"], "Its silence must not become the reason a connection failed")
         XCTAssertEqual(info.dialect, .onUDS)
         XCTAssertEqual(info.obdProtocol, .protocol6)
         XCTAssertEqual(info.vin, ScriptedCar.vin)
@@ -90,10 +95,10 @@ final class J1979Dash2Tests: XCTestCase {
     /// The first `0100` answered, the confirming ones didn't: still a classic car.
     func testOneClassicReplyDuringTheSearchRulesOutJ1979Dash2() async {
         let comm = ScriptedCar()
-        comm.queued["0100"] = [["7E8064100BE3FA813"]]
+        comm.queued["0100"] = [["NO DATA"], ["7E8064100BE3FA813"]]
         comm.replies["ATDPN"] = ["A6"]
         await assertSetupFails(comm)
-        XCTAssertFalse(comm.sent.contains("22F810"))
+        XCTAssertEqual(comm.sent, ["0100", "ATSP0", "0100", "ATDPN", "0100"])
     }
 
     func testOnlyTheExactIdentificationIsProof() async {
@@ -163,44 +168,79 @@ final class J1979Dash2Tests: XCTestCase {
         XCTAssertTrue(sut.expectedRespondersOnUDS.isEmpty)
     }
 
-    /// The app gives a manual connection 20 seconds, Bluetooth and adapter setup included. Every
-    /// unanswered `0100` costs a Bluetooth timeout here, which is the worst case.
+    /// Every unanswered `0100` costs a Bluetooth timeout here, the worst case. The app gives a
+    /// connection 20 seconds, and 15 more once the car is being asked about J1979-2.
     func testWorstCaseDetectionLeavesTimeForTheRestOfTheConnection() async throws {
         for (id, select) in [("7E8", "ATSP6"), ("18DAF110", "ATSP7")] {
             let comm = ScriptedCar(id: id, protocolCommand: select)
             comm.timesOut = ["0100"]
             _ = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
-            XCTAssertLessThan(comm.virtualSeconds, 14, "\(select)")
+            XCTAssertLessThan(comm.virtualSeconds - comm.virtualSecondsOnUDS, 14, "\(select)")
+            XCTAssertLessThan(comm.virtualSecondsOnUDS, 5, "\(select)")
         }
     }
 
-    /// A slow classic car or adapter: the preferred `0100` times out, then the automatic search
-    /// works. Asking for J1979-2 in between may cost it one short wait, not two full ones.
-    func testASlowClassicConnectionKeepsItsTime() async throws {
-        let comm = ScriptedCar()
-        comm.replies["0100"] = ["7E8064100BE3FA813"]
-        comm.replies["ATDPN"] = ["A6"]
-        comm.timeoutsLeft["0100"] = 3
-        comm.timesOut = ["22F810"]
-        let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
-
-        XCTAssertEqual(info.dialect, .classic)
-        XCTAssertEqual(comm.sent.filter { $0 == "22F810" }.count, 1)
-        XCTAssertFalse(comm.sent.contains("ATSP7"))
-        XCTAssertLessThan(comm.virtualSecondsOnUDS, 2, "Two full waits would cost 6.5")
-        // Everything else is what the same connection cost before the probe existed.
-        XCTAssertEqual(Set(comm.sent).subtracting(["ATSP6", "22F810"]).filter { $0.hasPrefix("22") || $0 == "ATSP7" }, [])
-        XCTAssertLessThan(comm.virtualSeconds, 20, "The app's limit for one attempt")
+    /// A classic car whose first `0100` fails is found by the automatic search, as before. Even one
+    /// that answers `22 F8 10` like a J1979-2 car is never asked.
+    func testAClassicCarThatMissesTheFirstRequestStaysClassic() async throws {
+        for firstFailures in [["NO DATA"], ["UNABLE TO CONNECT"]] {
+            let comm = ScriptedCar()
+            comm.replies["0100"] = ["7E8064100BE3FA813"]
+            comm.replies["ATDPN"] = ["A6"]
+            comm.queued["0100"] = [firstFailures]
+            let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
+            XCTAssertEqual(info.dialect, .classic)
+            XCTAssertFalse(comm.sent.contains { $0.hasPrefix("22") || $0 == "ATSP6" || $0 == "ATSP7" }, "\(comm.sent)")
+        }
     }
 
-    func testASilentClassicCarIsAskedOnBothProtocolsAndStillConnects() async throws {
+    /// A car that answers the question with anything else is on that protocol; the next one isn't
+    /// tried, and a "pending" answer isn't waited for twice.
+    func testAnAnswerThatIsNoProofEndsTheQuestion() async {
+        for reply in ["7E8037F2231", "7E8037F2278"] {
+            let comm = ScriptedCar()
+            comm.replies["22F810"] = [reply]
+            await assertSetupFails(comm)
+            XCTAssertEqual(comm.sent.filter { $0 == "22F810" }.count, 1)
+            XCTAssertFalse(comm.sent.contains("ATSP7"))
+        }
+    }
+
+    /// Another connection attempt takes the adapter over while an older one is asking. The older
+    /// one must not send another protocol command, claim the dialect or keep the longer limit.
+    func testAnOlderAttemptStopsAskingOnceANewerOneTakesOver() async {
+        // Silence, "busy" (which would be repeated) and proof.
+        for reply in [nil, ["7E8037F2221"], ["7E80462F81001"]] {
+            let comm = ScriptedCar()
+            comm.replies["22F810"] = reply
+            let sut = ELM327(comm: comm)
+            comm.onSend = { if $0 == "22F810" { comm.adapterConnection = .init(attempt: 2, peripheralID: nil) } }
+            do {
+                _ = try await sut.setupVehicle(preferredProtocol: .protocol6)
+                XCTFail("The older attempt must fail")
+            } catch {}
+            XCTAssertEqual(comm.sent, ["0100", "ATSP0", "0100", "ATSP6", "22F810"])
+            XCTAssertEqual(sut.dialect, .classic)
+            XCTAssertTrue(sut.expectedRespondersOnUDS.isEmpty)
+            XCTAssertFalse(sut.isTryingOnUDS)
+        }
+    }
+
+    /// Nothing at all is asked when the takeover came during the classic search.
+    func testATakeoverDuringTheClassicSearchSkipsTheQuestion() async {
         let comm = ScriptedCar()
-        comm.replies = ["0100": ["7E8064100BE3FA813"], "ATDPN": ["A6"]]
-        comm.queued["0100"] = [["NO DATA"]]
-        let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
-        XCTAssertEqual(info.dialect, .classic)
-        XCTAssertEqual(comm.sent.filter { $0 == "22F810" }.count, 2)
-        XCTAssertLessThan(comm.virtualSecondsOnUDS, 1.5)
+        comm.onSend = { if $0 == "ATSP0" { comm.adapterConnection = .init(attempt: 2, peripheralID: nil) } }
+        await assertSetupFails(comm)
+        XCTAssertEqual(comm.sent, ["0100", "ATSP0", "0100"])
+    }
+
+    /// An adapter that takes seconds for each command doesn't hold up the classic error.
+    func testTheQuestionHasOneTimeLimit() async {
+        let comm = ScriptedCar()
+        comm.replies["22F810"] = nil
+        comm.delays["ATSP6"] = 5
+        await assertSetupFails(comm)
+        XCTAssertEqual(comm.sent.last, "ATSP6")
     }
 
     // MARK: Supported data and VIN
@@ -502,6 +542,34 @@ final class J1979Dash2Tests: XCTestCase {
         XCTAssertFalse(report.isCleanForProfile)
     }
 
+    /// The gearbox wasn't heard at setup, reported a fault once, then went quiet.
+    func testAModuleThatReportedAFaultIsExpectedByLaterScans() async throws {
+        let (service, comm) = try await connectedService()
+        comm.add(ScriptedCar.stored, [0x59, 0x42, 0x33, 0xFF, 0xFF, 0x04, 0x22, 0x04, 0x20, 0x00, 0x08], id: "7E9")
+        _ = try await service.scanForTroubleCodes(profile: .full)
+        comm.replies[ScriptedCar.stored]?.removeAll { $0.hasPrefix("7E9") }
+
+        let second = try await service.scanForTroubleCodes(profile: .full)
+        XCTAssertEqual(second.services[.stored]?.responders?[gearbox], .noResponse)
+        XCTAssertFalse(second.isCleanForProfile)
+        // A new connection starts over: it may be another car.
+        _ = try await service.elm327.setupVehicle(preferredProtocol: .protocol6)
+        XCTAssertEqual(service.elm327.expectedRespondersOnUDS, [engine])
+    }
+
+    /// The gearbox's fault arrives next to the engine's "busy", and the repeat is unreadable.
+    func testAFaultBeforeADamagedRepeatIsStillExpectedLater() async throws {
+        let (service, comm) = try await connectedService()
+        comm.queued[ScriptedCar.stored] = [
+            ["7E8037F1921"] + MOCKComm.canLines([0x59, 0x42, 0x33, 0xFF, 0xFF, 0x04, 0x22, 0x04, 0x20, 0x00, 0x08], id: "7E9"),
+            ["AMBIGUOUS"],
+        ]
+        _ = try await service.scanForTroubleCodes(profile: .full)
+        let second = try await service.scanForTroubleCodes(profile: .full)
+        XCTAssertEqual(second.services[.stored]?.responders?[gearbox], .noResponse)
+        XCTAssertFalse(second.isCleanForProfile)
+    }
+
     /// Clean, then "pending" with no answer on the repeat another module's "busy" caused.
     func testAnEmptyListDoesNotStandWhileItsModuleOwesANewerAnswer() async throws {
         let (service, comm) = try await connectedService()
@@ -528,14 +596,19 @@ final class J1979Dash2Tests: XCTestCase {
     func testAFailedProofLeavesNoTraceOnAClassicScan() async throws {
         let comm = ScriptedCar()
         comm.replies = [
-            "0100": ["7E8064100BE3FA813"], "ATDPN": ["A6"], "22F810": ["7E90462F81002"],
+            "ATDPN": ["A6"], "22F810": ["7E90462F81002"],
             "0101": ["7E8064101000 76500".replacingOccurrences(of: " ", with: "")], "03": ["7E8024300"],
         ]
-        comm.queued["0100"] = [["NO DATA"]]
         let service = OBDService(comm: comm, connectionType: .bluetooth)
+        do {
+            _ = try await service.elm327.setupVehicle(preferredProtocol: .protocol6)
+            XCTFail("Nothing proved a dialect")
+        } catch {}
+        XCTAssertTrue(comm.sent.contains("22F810"))
+        // The ignition comes on and the same adapter object connects again.
+        comm.replies["0100"] = ["7E8064100BE3FA813"]
         let info = try await service.elm327.setupVehicle(preferredProtocol: .protocol6)
         XCTAssertEqual(info.dialect, .classic)
-        XCTAssertTrue(comm.sent.contains("22F810"))
         XCTAssertTrue(service.elm327.expectedRespondersOnUDS.isEmpty)
         let report = try await service.scanForTroubleCodes(profile: .storedOnly)
         XCTAssertTrue(report.isCleanForProfile)
@@ -675,7 +748,7 @@ final class J1979Dash2Tests: XCTestCase {
 
     private func assertSetupFails(_ comm: ScriptedCar, _ message: String = "", line: UInt = #line) async {
         do {
-            let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: nil)
+            let info = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
             XCTFail("Connected as \(String(describing: info.dialect)) \(message)", line: line)
         } catch {}
     }
@@ -703,6 +776,12 @@ private final class ScriptedCar: CommProtocol {
     /// The wait after "pending" each request allowed.
     var listenDeadlines: [String: [TimeInterval]] = [:]
     var sent: [String] = []
+    /// The commands sent as optional ones.
+    var optional: [String] = []
+    var onSend: (String) -> Void = { _ in }
+    var adapterConnection = OBDAdapterConnectionSnapshot(attempt: 1, peripheralID: nil)
+    /// Real seconds a command takes.
+    var delays: [String: Double] = [:]
     /// What the exchange would have cost on Bluetooth: 3 s and a pause per timeout.
     var virtualSeconds = 0.0
     /// The part of it spent on service 22, choosing its protocol included.
@@ -734,6 +813,8 @@ private final class ScriptedCar: CommProtocol {
 
     func sendCommand(_ command: String, retries: Int) async throws -> [String] {
         sent.append(command)
+        onSend(command)
+        if let delay = delays[command] { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
         let started = virtualSeconds
         defer { if command.hasPrefix("22") || ["ATSP6", "ATSP7"].contains(command) { virtualSecondsOnUDS += virtualSeconds - started } }
         for _ in 0 ..< retries where timeoutsLeft[command, default: 0] > 0 {
@@ -754,6 +835,7 @@ private final class ScriptedCar: CommProtocol {
         if queued[command]?.isEmpty == false {
             let next = queued[command]!.removeFirst()
             if next == ["NO DATA"] { throw BLEManagerError.noData }
+            if next == ["AMBIGUOUS"] { throw OBDStreamError.ambiguousResponse }
             return next
         }
         // Nobody hears a request sent on the wrong protocol. A car that answered `0100` is on
@@ -780,6 +862,21 @@ private final class ScriptedCar: CommProtocol {
         defer { self.responseTimeout = nil }
         return try await sendCommandTransaction(
             command, retries: retries, shouldContinueListening: shouldContinueListening, listenDeadline: listenDeadline)
+    }
+
+    func sendOptionalCommand(_ command: String) async throws -> [String] {
+        optional.append(command)
+        return try await sendCommand(command, retries: 1)
+    }
+
+    func sendOptionalCommandTransaction(
+        _ command: String, responseTimeout: TimeInterval?,
+        shouldContinueListening: @escaping @Sendable ([String]) -> Bool, listenDeadline: TimeInterval
+    ) async throws -> [String] {
+        optional.append(command)
+        return try await sendCommandTransaction(
+            command, retries: 1, responseTimeout: responseTimeout,
+            shouldContinueListening: shouldContinueListening, listenDeadline: listenDeadline)
     }
 
     func disconnectPeripheral() { connectionState = .disconnected }

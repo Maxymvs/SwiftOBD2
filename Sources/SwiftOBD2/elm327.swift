@@ -96,12 +96,19 @@ class ELM327 {
     /// Which diagnostic language the connected car proved. Every read below branches on it.
     private(set) var dialect: OBDDialect = .classic
 
-    /// The modules of a J1979-2 car that proved the dialect or listed their data during setup, the
-    /// only time this changes. One that says nothing to a code request leaves the scan incomplete.
+    /// The modules of a J1979-2 car that proved the dialect, listed their data or answered a code
+    /// list on this connection. One that says nothing to a code request leaves the scan incomplete.
     /// Empty on classic cars.
     private(set) var expectedRespondersOnUDS: Set<ECUAddress> = []
 
     func expectRespondersOnUDS(_ addresses: some Sequence<ECUAddress>) { expectedRespondersOnUDS.formUnion(addresses) }
+
+    /// True from the moment classic detection has failed and the car is asked about J1979-2 until
+    /// setup ends. The app reads it from another task, to give only such a connection more time.
+    var isTryingOnUDS: Bool { onUDSSetupLock.withLock { setupTryingOnUDS != nil } }
+    private let onUDSSetupLock = NSLock()
+    /// The setup that is asking. An older setup that ends late never clears a newer one's.
+    private var setupTryingOnUDS: UUID?
 
     /// A valid `41 00` was seen during detection, so the car is classic whatever else fails.
     private var sawClassicReply = false
@@ -166,7 +173,9 @@ class ELM327 {
     ///     - `SetupError.invalidProtocol` if the protocol is not recognized.
     func setupVehicle(preferredProtocol: PROTOCOL?) async throws -> OBDInfo {
         //        var obdProtocol: PROTOCOL?
-        let detectedProtocol = try await detectProtocol(preferredProtocol: preferredProtocol)
+        let setup = UUID()
+        defer { onUDSSetupLock.withLock { if setupTryingOnUDS == setup { setupTryingOnUDS = nil } } }
+        let detectedProtocol = try await detectProtocol(preferredProtocol: preferredProtocol, setup: setup)
         guard !comm.requiresStrictAddressingRecovery else {
             throw OEMAddressingGateError.addressingUnresolved
         }
@@ -233,19 +242,36 @@ class ELM327 {
 
     // MARK: - Protocol Selection
 
+    /// Detects the protocol the way classic cars need it, and only when that has failed asks the
+    /// car whether it speaks J1979-2. A classic car that connects never notices the question, and
+    /// one that doesn't still fails with its own error.
+    private func detectProtocol(preferredProtocol: PROTOCOL?, setup: UUID) async throws -> PROTOCOL {
+        let connection = comm.adapterConnection
+        dialect = .classic
+        sawClassicReply = false
+        expectedRespondersOnUDS = []
+        lastProbeResponse = []
+        do {
+            return try await detectClassicProtocol(preferredProtocol: preferredProtocol)
+        } catch {
+            try Self.rethrowCancellation(error)
+            // A newer connection attempt may have taken the adapter over meanwhile.
+            guard !sawClassicReply, comm.adapterConnection == connection else { throw error }
+            onUDSSetupLock.withLock { setupTryingOnUDS = setup }
+            guard let found = try await detectOnUDS(
+                busAnswered: Self.containsFrame(lastProbeResponse), on: connection
+            ), comm.adapterConnection == connection else { throw error }
+            dialect = .onUDS
+            return found
+        }
+    }
+
     /// Detects the appropriate OBD protocol by attempting preferred and fallback protocols.
     /// - Parameter preferredProtocol: An optional preferred protocol to attempt first.
     /// - Returns: The detected `PROTOCOL`.
     /// - Throws: `ELM327Error` if detection fails.
-    ///
-    /// A valid `41 00` always wins and keeps the car on the classic path. Only when `0100` brings
-    /// none is the car asked whether it speaks J1979-2, before any longer search.
-    private func detectProtocol(preferredProtocol: PROTOCOL? = nil) async throws -> PROTOCOL {
+    private func detectClassicProtocol(preferredProtocol: PROTOCOL?) async throws -> PROTOCOL {
         logger.info("Starting protocol detection...")
-        dialect = .classic
-        sawClassicReply = false
-        expectedRespondersOnUDS = []
-        var probedOnUDS: Set<PROTOCOL> = []
 
         if let protocolToTest = preferredProtocol {
             logger.info("Attempting preferred protocol: \(protocolToTest.description)")
@@ -258,36 +284,19 @@ class ELM327 {
                 return protocolToTest
             }
             try Task.checkCancellation()
-            let busAnswered = Self.containsFrame(lastProbeResponse)
-            if let found = try await detectOnUDS(probed: &probedOnUDS, busAnswered: busAnswered) {
-                dialect = .onUDS
-                return found
-            }
-            if protocolToTest.isCAN, busAnswered {
+            if protocolToTest.isCAN, Self.containsFrame(lastProbeResponse) {
                 throw ELM327Error.unsupportedDiagnosticDialect
             }
             // One automatic negotiation within the caller's connection budget. Never
             // run the long manual sweep after a preferred-protocol failure.
-            do {
-                return try await detectProtocolAutomatically()
-            } catch ELM327Error.unsupportedDiagnosticDialect {
-                if !sawClassicReply, let found = try await detectOnUDS(probed: &probedOnUDS, busAnswered: true) {
-                    dialect = .onUDS
-                    return found
-                }
-                throw ELM327Error.unsupportedDiagnosticDialect
-            }
+            return try await detectProtocolAutomatically()
         }
         do {
             return try await detectProtocolAutomatically()
+        } catch ELM327Error.unsupportedDiagnosticDialect {
+            throw ELM327Error.unsupportedDiagnosticDialect
         } catch {
             try Task.checkCancellation()
-            let busAnswered = Self.containsFrame(lastProbeResponse)
-            if !sawClassicReply, let found = try await detectOnUDS(probed: &probedOnUDS, busAnswered: busAnswered) {
-                dialect = .onUDS
-                return found
-            }
-            if case ELM327Error.unsupportedDiagnosticDialect = error { throw error }
             return try await detectProtocolManually()
         }
     }
@@ -299,7 +308,8 @@ class ELM327 {
         _ = try await okResponse("ATSP0")
         try await Task.sleep(nanoseconds: 1_000_000_000)
         lastProbeResponse = []
-        if Self.isClassicReply(try await sendCommand("0100")) { sawClassicReply = true }
+        lastProbeResponse = try await sendCommand("0100")
+        if Self.isClassicReply(lastProbeResponse) { sawClassicReply = true }
 
         let obdProtocolNumber = try await sendCommand("ATDPN")
 
