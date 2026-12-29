@@ -119,6 +119,7 @@ extension DTCResponderOutcome {
     ///
     /// The ordering is what makes a multi-attempt merge **monotonic**: evidence only ever gets
     /// stronger, so a re-send can never take away what an earlier attempt proved.
+    /// - `-1` no response from a module known to be there.
     /// - `0` an interim NRC (`0x21` busy / `0x78` pending): the exchange never resolved — the
     ///   weakest thing a responder can say.
     /// - `1` malformed: bytes arrived, unusable.
@@ -128,6 +129,8 @@ extension DTCResponderOutcome {
         switch self {
         case let .negativeResponse(nrc):
             return nrc.isTerminal ? 2 : 0
+        case .noResponse:
+            return -1
         case .malformed:
             return 1
         case .responded:
@@ -141,7 +144,7 @@ extension DTCResponderOutcome {
     /// silently erased verified codes — attempt 1 reports `P0104`, the busy-driven re-send is
     /// answered `43 00`, and the code disappears. The lattice guarantees instead:
     /// - **verified codes are sticky and union**: once a responder reported codes, later answers
-    ///   may only *add* to them (deduplicated by code, order-stable), and no later clean, busy,
+    ///   may only *add* to them (deduplicated by code and failure type, order-stable), and no later clean, busy,
     ///   malformed or refusal removes or downgrades them;
     /// - **verified clean is sticky against noise**, but upgraded by codes;
     /// - **busy upgrades to anything non-busy** — the whole point of the re-send — and survives as
@@ -164,8 +167,9 @@ extension DTCResponderOutcome {
         case let (.responded(previousCodes), .responded(latestCodes)):
             // Union with the previous order first: codes only ever accumulate.
             var codes = previousCodes
-            let known = Set(previousCodes.map(\.code))
-            codes.append(contentsOf: latestCodes.filter { !known.contains($0.code) })
+            codes.append(contentsOf: latestCodes.filter { latest in
+                !previousCodes.contains { $0.code == latest.code && $0.failureType == latest.failureType }
+            })
             return .responded(codes: codes)
         case (.malformed, .malformed):
             return .malformed
@@ -173,6 +177,17 @@ extension DTCResponderOutcome {
             // Two NRCs of equal rank: the newest is the observed evidence (D15's "last NRC").
             return latest
         }
+    }
+}
+
+extension DTCServiceResult {
+    /// The same result, with every expected module that said nothing recorded as silent, so one
+    /// module's empty list can't speak for another. Request-level silence stays as it is.
+    func addingSilentModules(_ expected: Set<ECUAddress>) -> DTCServiceResult {
+        guard let responders, !expected.isEmpty else { return self }
+        var outcomes = responders.outcomes
+        for address in expected where outcomes[address] == nil { outcomes[address] = .noResponse }
+        return DTCResponders(outcomes).map { .answered($0) } ?? self
     }
 }
 
@@ -306,6 +321,8 @@ extension ELM327 {
 
         var completed: [DTCService: DTCServiceResult] = [:]
         let statusRead = try await readStatus(profile: profile)
+        /// Modules that must answer every list on a J1979-2 car; classic scans expect none.
+        var expected = expectedRespondersOnUDS
 
         for (index, service) in requested.enumerated() {
             // Interruption is observed at service *boundaries* — once a service has resolved its
@@ -319,10 +336,18 @@ extension ELM327 {
                 profile: profile,
                 completed: completed,
                 statusRead: statusRead
-            )
+            ).addingSilentModules(expected)
             recordUnsupportedEvidence(for: service, result: result)
+            if dialect == .onUDS, let responders = result.responders {
+                expected.formUnion(responders.addresses.filter { address in
+                    if case .responded? = responders[address] { return true }
+                    return false
+                })
+            }
             completed[service] = result
         }
+        // A module first heard on a later list was silent on the earlier ones.
+        completed = completed.mapValues { $0.addingSilentModules(expected) }
 
         return DTCScanReport.evidence(profile: profile, services: completed, statusRead: statusRead)
     }
@@ -350,6 +375,8 @@ extension ELM327 {
         if Task.isCancelled {
             throw DTCScanError.cancelled(.empty(profile: profile))
         }
+        // J1979-2 keeps readiness in `F501`, whose layout has no public source: nothing is asked.
+        if dialect == .onUDS { return .unsupportedFormat }
         do {
             let lines = try await sendCommand(Self.dtcStatusRequest)
             return DTCResponseParser.parseStatus(lines: lines, family: dtcProtocolFamily)
@@ -369,7 +396,7 @@ extension ELM327 {
 
     /// Sends one DTC service request and extracts its outcome, applying the NRC dispositions.
     ///
-    /// The request format is unchanged (a bare `"03"`/`"07"`/`"0A"`); only the response handling
+    /// The request is a bare `"03"`/`"07"`/`"0A"`, or service 19 on a J1979-2 car; only the response handling
     /// and the re-send rules live here:
     /// - a thrown *recoverable* error is retried up to ``dtcTransportAttempts`` times;
     /// - `0x78` response-pending is **never** retransmitted — the transport keeps listening
@@ -426,7 +453,9 @@ extension ELM327 {
                 }
             }
 
-            let result = DTCResponseParser.parse(lines: lines, service: service, family: dtcProtocolFamily)
+            let result = dialect == .onUDS
+                ? J1979Dash2Reply.codes(lines, service: service, family: dtcProtocolFamily)
+                : DTCResponseParser.parse(lines: lines, service: service, family: dtcProtocolFamily)
 
             // The first attempt's request-level answer stands on its own; a *re-send* that
             // produces no responders must not discard the evidence already gathered.
@@ -439,10 +468,15 @@ extension ELM327 {
             for address in responders.addresses {
                 guard let latest = responders[address] else { continue }
                 merged[address] = DTCResponderOutcome.merging(previous: merged[address], latest: latest)
+                // An empty list doesn't outlive a newer answer from the same module that isn't a list.
+                if dialect == .onUDS, merged[address] == .responded(codes: []) { merged[address] = latest }
             }
 
             let busyResponders = Self.busyResponders(in: merged)
-            guard !busyResponders.isEmpty, busyAttempts < Self.dtcBusyExtraAttempts else {
+            // On a J1979-2 car a repeat while another module still owes its answer could be handed
+            // that late answer: confirmed and pending replies look the same.
+            let owesAnswer = dialect == .onUDS && responders.outcomes.values.contains(.negativeResponse(.responsePending))
+            guard !busyResponders.isEmpty, !owesAnswer, busyAttempts < Self.dtcBusyExtraAttempts else {
                 return Self.answered(merged) ?? result
             }
             busyAttempts += 1
@@ -472,6 +506,7 @@ extension ELM327 {
     /// invented.
     private func sendDTCRequest(_ service: DTCService) async throws -> [String] {
         let family = dtcProtocolFamily
+        if dialect == .onUDS { return try await linesOnUDS(.codes(service), family: family) }
         return try await commManager.sendCommandTransaction(
             service.requestMode,
             retries: 1,

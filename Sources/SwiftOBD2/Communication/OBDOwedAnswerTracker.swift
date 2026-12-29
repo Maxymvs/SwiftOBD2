@@ -796,7 +796,8 @@ struct OBDOwedAnswerTracker {
         var startsFullVIN: Bool { isVIN && (self[0] != 0x49 || (count >= 3 && self[2] == 1)) }
         var isVIN: Bool {
             (count >= 2 && self[0] == 0x49 && self[1] == 0x02) ||
-                (count >= 3 && self[0] == 0x62 && self[1] == 0xF1 && self[2] == 0x90)
+                // UDS and J1979-2 VIN identifiers.
+                (count >= 3 && self[0] == 0x62 && ((self[1] == 0xF1 && self[2] == 0x90) || (self[1] == 0xF8 && self[2] == 0x02)))
         }
 
         subscript(index: Int) -> UInt8 {

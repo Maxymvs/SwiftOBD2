@@ -36,6 +36,8 @@ struct MockECUSettings {
     var vinNumber = ""
     /// Which DTC scenario the mock answers 03/07/0A (and the `0101` count) with.
     var dtcScenario: MockDTCScenario = .codes
+    /// `.onUDS` makes a car that speaks only J1979-2 and ignores every classic request.
+    var dialect: OBDDialect = .classic
 }
 
 class MOCKComm: CommProtocol {
@@ -55,6 +57,8 @@ class MOCKComm: CommProtocol {
     func sendCommand(_ command: String, retries: Int = 3) async throws -> [String] {
         logger.info("Sending command: \(command)")
         var header = ""
+
+        if ecuSettings.dialect == .onUDS, command.isHex { return onUDSResponse(to: command) }
 
         let prefix = String(command.prefix(2))
         if prefix == "01" || prefix == "06" || prefix == "09" {
@@ -221,6 +225,82 @@ class MOCKComm: CommProtocol {
         let storedCount = mockCodes(for: .stored).count
         let byteA = String(format: "%02X", (storedCount > 0 ? 0x80 : 0x00) | storedCount)
         return "01 " + byteA + " 34 56 78 00"
+    }
+
+    // MARK: J1979-2 car
+
+    /// Answers the J1979-2 reads from the same values the classic mock uses. Anything else,
+    /// classic requests included, gets the silence the standard asks for.
+    private func onUDSResponse(to command: String) -> [String] {
+        guard let payload = onUDSPayload(for: command.hexBytes) else { return ["NO DATA"] }
+        return Self.canLines(payload)
+    }
+
+    private func onUDSPayload(for request: [UInt8]) -> [UInt8]? {
+        switch request {
+        case [0x22, 0xF8, 0x10]:
+            return [0x62, 0xF8, 0x10, 0x01]
+        case [0x22, 0xF8, 0x02]:
+            guard let vin = OBDCommand.mockResponse(forCommand: "0902") else { return nil }
+            return [0x62, 0xF8, 0x02] + vin.replacingOccurrences(of: " ", with: "").hexBytes.dropFirst(2)
+        case _ where request.count == 3 && request.starts(with: [0x22, 0xF4]):
+            return mockValue(of: request[2]).map { [0x62, 0xF4, request[2]] + $0 }
+        case J1979Dash2Request.codes(.stored).bytes:
+            return [0x59, 0x42, 0x33, 0xFF, 0xFF, 0x04]
+                + mockCodes(for: .stored).flatMap { [0x02] + Self.codeBytes($0) + [0x08] }
+        case J1979Dash2Request.codes(.pending).bytes:
+            return [0x59, 0x42, 0x33, 0xFF, 0xFF, 0x04]
+                + mockCodes(for: .pending).flatMap { [0x02] + Self.codeBytes($0) + [0x04] }
+        case J1979Dash2Request.codes(.permanent).bytes:
+            return [0x59, 0x55, 0x33, 0xFF, 0x04]
+        case _ where request.count == 6 && request.starts(with: [0x19, 0x04]):
+            return freezeFrame(code: Array(request[2 ... 4]), record: request[5])
+        default:
+            return nil
+        }
+    }
+
+    private func mockValue(of pid: UInt8) -> [UInt8]? {
+        guard let command = OBDCommand.from(command: String(format: "01%02X", pid)),
+              let value = OBDCommand.mockResponse(forCommand: command.properties.command)?
+                  .replacingOccurrences(of: " ", with: "").hexBytes,
+              value.first == pid, value.count >= command.properties.bytes else { return nil }
+        return Array(value[1 ..< command.properties.bytes])
+    }
+
+    /// The first stored code has both frames: 83 °C, 1,700 rpm and 65 km/h, then 90 °C and idle.
+    private func freezeFrame(code: [UInt8], record: UInt8) -> [UInt8]? {
+        let stored = mockCodes(for: .stored).map(Self.codeBytes)
+        guard let index = stored.firstIndex(of: code) else { return nil }
+        let head = [0x59, 0x04] + code + [0x08]
+        guard index == 0 else { return head }
+        switch record {
+        case 0x00: return head + [0x00, 0x03, 0xF4, 0x05, 0x7B, 0xF4, 0x0C, 0x1A, 0x90, 0xF4, 0x0D, 0x41]
+        case 0xF0: return head + [0xF0, 0x03, 0xF4, 0x05, 0x82, 0xF4, 0x0C, 0x0C, 0x80, 0xF4, 0x0D, 0x00]
+        default: return head
+        }
+    }
+
+    private static func codeBytes(_ code: String) -> [UInt8] {
+        J1979Dash2Code(code: code, failureType: 0x00)?.bytes ?? []
+    }
+
+    /// ISO-TP frames from the engine, padded to eight bytes.
+    static func canLines(_ payload: [UInt8], id: String = "7E8") -> [String] {
+        func line(_ bytes: [UInt8]) -> String {
+            let padded = bytes + Array(repeating: 0x00, count: 8 - bytes.count)
+            return id + padded.map { String(format: "%02X", $0) }.joined()
+        }
+        guard payload.count > 7 else { return [line([UInt8(payload.count)] + payload)] }
+        var lines = [line([0x10 | UInt8(payload.count >> 8), UInt8(payload.count & 0xFF)] + payload.prefix(6))]
+        var rest = payload.dropFirst(6)
+        var sequence: UInt8 = 1
+        while !rest.isEmpty {
+            lines.append(line([0x20 | sequence] + rest.prefix(7)))
+            rest = rest.dropFirst(7)
+            sequence = (sequence + 1) & 0x0F
+        }
+        return lines
     }
 
     func disconnectPeripheral() {

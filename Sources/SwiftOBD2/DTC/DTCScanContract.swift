@@ -94,12 +94,17 @@ public struct DTCObservation: Sendable, Hashable {
     public let ecuAddress: ECUAddress
     /// Optional library-table description; consumers should prefer their own lookup.
     public let description: String?
+    /// The third byte of a J1979-2 code: how the part failed. Nil on classic cars.
+    public let failureType: UInt8?
 
-    public init(code: String, kind: DTCKind, ecuAddress: ECUAddress, description: String? = nil) {
+    public init(
+        code: String, kind: DTCKind, ecuAddress: ECUAddress, description: String? = nil, failureType: UInt8? = nil
+    ) {
         self.code = code
         self.kind = kind
         self.ecuAddress = ecuAddress
         self.description = description
+        self.failureType = failureType
     }
 }
 
@@ -180,6 +185,9 @@ public enum DTCResponderOutcome: Sendable, Equatable {
     /// This responder's message was unusable. Carries no payload: salvage means keeping
     /// *other* responders' valid messages, never partial pairs out of a damaged one.
     case malformed
+    /// This module answered while the link was set up, but not this request, although others did.
+    /// Recorded on J1979-2 cars only. Not clean: its codes are unknown.
+    case noResponse
 
     /// Whether the request/response exchange with this responder concluded definitively.
     ///
@@ -191,7 +199,7 @@ public enum DTCResponderOutcome: Sendable, Equatable {
             return true
         case let .negativeResponse(nrc):
             return nrc.isTerminal
-        case .malformed:
+        case .malformed, .noResponse:
             return false
         }
     }
@@ -312,6 +320,9 @@ public struct DTCStatusResponders: Sendable, Equatable {
 public enum DTCStatusReadResult: Sendable, Equatable {
     /// The scan did not read `0101` (e.g. the consumer reads it itself).
     case notAttempted
+    /// The car keeps this somewhere the library can't decode yet (J1979-2 readiness, `F501`).
+    /// Nothing was asked.
+    case unsupportedFormat
     case answered(DTCStatusResponders)
     case noResponse
     case invalidResponse

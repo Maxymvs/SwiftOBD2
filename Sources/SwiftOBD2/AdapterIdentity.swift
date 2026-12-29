@@ -119,4 +119,18 @@ extension OBDInfo {
         }
         return headers.isEmpty ? nil : headers.sorted()
     }
+
+    /// The same headers, from modules already told apart by address.
+    static func responderHeaders(of addresses: [ECUAddress], obdProtocol: PROTOCOL?) -> [String]? {
+        let headers: [String]
+        switch obdProtocol {
+        case .protocol6, .protocol8:
+            headers = addresses.filter { (0x7E8 ... 0x7EF).contains($0.raw) }.map { String(format: "%03X", $0.raw) }
+        case .protocol7, .protocol9:
+            headers = addresses.filter { $0.raw >> 8 == 0x18DAF1 }.map { String(format: "%08X", $0.raw) }
+        default:
+            return nil
+        }
+        return headers.isEmpty ? nil : headers.sorted()
+    }
 }

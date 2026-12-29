@@ -139,7 +139,7 @@ final class OEMRequestPolicyTests: XCTestCase {
     }
 
     func testVINIsDenied() {
-        XCTAssertEqual(OEMRequestPolicy.deniedDataIdentifiers, [0xF190])
+        XCTAssertEqual(OEMRequestPolicy.deniedDataIdentifiers, [0xF190, 0xF802])
         for target in OEMRequestPolicy.allowedTargets {
             XCTAssertThrowsError(try OEMRequestPolicy.validate(target: target, dataIdentifiers: [0xF190]))
         }

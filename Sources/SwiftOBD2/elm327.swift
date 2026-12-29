@@ -22,7 +22,7 @@ enum ELM327Error: Error, LocalizedError {
     case noProtocolFound
     /// A CAN vehicle answered `0100` but not with the legacy `41 00`, e.g. a negative response.
     /// The bus is up but standard OBD-II Mode 01 isn't spoken, so probing other protocols is
-    /// pointless. Not proof of OBDonUDS (SAE J1979-2) — only that legacy OBD-II was refused.
+    /// pointless. The J1979-2 proof request was sent too and wasn't answered as J1979-2.
     case unsupportedDiagnosticDialect
     case invalidResponse(message: String)
     case ignitionOff
@@ -51,6 +51,12 @@ enum ELM327Error: Error, LocalizedError {
             return "An unknown error occurred."
         }
     }
+}
+
+/// Clearing codes isn't available on this car's diagnostic dialect. Nothing was sent.
+public struct OBDClearUnsupportedError: Error, LocalizedError, Equatable {
+    public init() {}
+    public var errorDescription: String? { "Clearing codes isn't supported on this vehicle yet." }
 }
 
 class ELM327 {
@@ -86,6 +92,19 @@ class ELM327 {
 
     /// The raw lines of the most recent `0100` probe, valid or not.
     private var lastProbeResponse: [String] = []
+
+    /// Which diagnostic language the connected car proved. Every read below branches on it.
+    private(set) var dialect: OBDDialect = .classic
+
+    /// The modules of a J1979-2 car that proved the dialect or listed their data during setup, the
+    /// only time this changes. One that says nothing to a code request leaves the scan incomplete.
+    /// Empty on classic cars.
+    private(set) var expectedRespondersOnUDS: Set<ECUAddress> = []
+
+    func expectRespondersOnUDS(_ addresses: some Sequence<ECUAddress>) { expectedRespondersOnUDS.formUnion(addresses) }
+
+    /// A valid `41 00` was seen during detection, so the car is classic whatever else fails.
+    private var sawClassicReply = false
 
     /// The vehicle the current session is talking to (its VIN when the adapter gave us one).
     var vehicleIdentifier: String?
@@ -161,6 +180,8 @@ class ELM327 {
         // of leaving a silent `nil` parser that only surfaces as an unrelated parse failure.
         canProtocol = try detectedProtocol.parserImplementation()
 
+        if dialect == .onUDS { return try await setupVehicleOnUDS(detectedProtocol) }
+
         let vin = await requestVin()
         vehicleIdentifier = vin
 
@@ -182,7 +203,31 @@ class ELM327 {
             supportedPIDs: supportedPIDs,
             obdProtocol: detectedProtocol,
             ecuMap: ecuMap,
-            responderHeaders: OBDInfo.responderHeaders(from: r100, obdProtocol: detectedProtocol)
+            responderHeaders: OBDInfo.responderHeaders(from: r100, obdProtocol: detectedProtocol),
+            dialect: .classic
+        )
+    }
+
+    private func setupVehicleOnUDS(_ detectedProtocol: PROTOCOL) async throws -> OBDInfo {
+        let vin = await requestVinOnUDS()
+        vehicleIdentifier = vin
+
+        let support = await supportOnUDS()
+        try Task.checkCancellation()
+        guard !support.responders.isEmpty else {
+            throw ELM327Error.invalidResponse(message: "Invalid response to 22F400")
+        }
+        expectRespondersOnUDS(support.allResponders)
+
+        connectionState = .connectedToVehicle
+        return OBDInfo(
+            vin: vin,
+            supportedPIDs: support.commands,
+            obdProtocol: detectedProtocol,
+            ecuMap: Self.ecuMapOnUDS(support.responders),
+            responderHeaders: OBDInfo.responderHeaders(of: support.responders, obdProtocol: detectedProtocol),
+            dialect: .onUDS,
+            isSupportedDataPartial: support.isComplete ? nil : true
         )
     }
 
@@ -192,8 +237,15 @@ class ELM327 {
     /// - Parameter preferredProtocol: An optional preferred protocol to attempt first.
     /// - Returns: The detected `PROTOCOL`.
     /// - Throws: `ELM327Error` if detection fails.
+    ///
+    /// A valid `41 00` always wins and keeps the car on the classic path. Only when `0100` brings
+    /// none is the car asked whether it speaks J1979-2, before any longer search.
     private func detectProtocol(preferredProtocol: PROTOCOL? = nil) async throws -> PROTOCOL {
         logger.info("Starting protocol detection...")
+        dialect = .classic
+        sawClassicReply = false
+        expectedRespondersOnUDS = []
+        var probedOnUDS: Set<PROTOCOL> = []
 
         if let protocolToTest = preferredProtocol {
             logger.info("Attempting preferred protocol: \(protocolToTest.description)")
@@ -206,19 +258,36 @@ class ELM327 {
                 return protocolToTest
             }
             try Task.checkCancellation()
-            if protocolToTest.isCAN, Self.containsFrame(lastProbeResponse) {
+            let busAnswered = Self.containsFrame(lastProbeResponse)
+            if let found = try await detectOnUDS(probed: &probedOnUDS, busAnswered: busAnswered) {
+                dialect = .onUDS
+                return found
+            }
+            if protocolToTest.isCAN, busAnswered {
                 throw ELM327Error.unsupportedDiagnosticDialect
             }
             // One automatic negotiation within the caller's connection budget. Never
             // run the long manual sweep after a preferred-protocol failure.
-            return try await detectProtocolAutomatically()
+            do {
+                return try await detectProtocolAutomatically()
+            } catch ELM327Error.unsupportedDiagnosticDialect {
+                if !sawClassicReply, let found = try await detectOnUDS(probed: &probedOnUDS, busAnswered: true) {
+                    dialect = .onUDS
+                    return found
+                }
+                throw ELM327Error.unsupportedDiagnosticDialect
+            }
         }
         do {
             return try await detectProtocolAutomatically()
-        } catch ELM327Error.unsupportedDiagnosticDialect {
-            throw ELM327Error.unsupportedDiagnosticDialect
         } catch {
             try Task.checkCancellation()
+            let busAnswered = Self.containsFrame(lastProbeResponse)
+            if !sawClassicReply, let found = try await detectOnUDS(probed: &probedOnUDS, busAnswered: busAnswered) {
+                dialect = .onUDS
+                return found
+            }
+            if case ELM327Error.unsupportedDiagnosticDialect = error { throw error }
             return try await detectProtocolManually()
         }
     }
@@ -229,7 +298,8 @@ class ELM327 {
     private func detectProtocolAutomatically() async throws -> PROTOCOL {
         _ = try await okResponse("ATSP0")
         try await Task.sleep(nanoseconds: 1_000_000_000)
-        _ = try await sendCommand("0100")
+        lastProbeResponse = []
+        if Self.isClassicReply(try await sendCommand("0100")) { sawClassicReply = true }
 
         let obdProtocolNumber = try await sendCommand("ATDPN")
 
@@ -238,14 +308,7 @@ class ELM327 {
             let answer = BLECommandExchange.answerLines(to: "ATDPN", from: obdProtocolNumber)
             obdProtocol = OEMAddressingGate.reportedProtocol(answer) ?? nil
         } else {
-            // Keep the normal detection convention used by some clones and the demo adapter
-            // (e.g. "06"). Only the strict recovery path treats ATDPN as proof.
-            let answer = BLECommandExchange.answerLines(to: "ATDPN", from: obdProtocolNumber)
-            if answer.count == 1, answer[0].count == 2, answer[0].hasPrefix("0") {
-                obdProtocol = PROTOCOL(rawValue: String(answer[0].dropFirst()))
-            } else {
-                obdProtocol = OEMAddressingGate.reportedProtocol(answer) ?? nil
-            }
+            obdProtocol = Self.protocolNumber(from: obdProtocolNumber)
         }
         guard let obdProtocol else {
             throw ELM327Error.invalidResponse(message: "Invalid protocol number (\(OBDReplyLogText.summary(obdProtocolNumber)))")
@@ -259,6 +322,16 @@ class ELM327 {
         }
 
         return obdProtocol
+    }
+
+    /// The protocol an `ATDPN` reply names. Keeps the normal detection convention used by some
+    /// clones and the demo adapter (e.g. "06"). Only the strict recovery path treats `ATDPN` as proof.
+    static func protocolNumber(from lines: [String]) -> PROTOCOL? {
+        let answer = BLECommandExchange.answerLines(to: "ATDPN", from: lines)
+        if answer.count == 1, answer[0].count == 2, answer[0].hasPrefix("0") {
+            return PROTOCOL(rawValue: String(answer[0].dropFirst()))
+        }
+        return OEMAddressingGate.reportedProtocol(answer) ?? nil
     }
 
     /// Whether any line is a raw bus frame (hex only) rather than adapter status text such as
@@ -298,7 +371,7 @@ class ELM327 {
         lastProbeResponse = response ?? []
 
         if let response = response,
-           response.contains(where: { $0.range(of: #"41\s*00"#, options: .regularExpression) != nil }) {
+           Self.isClassicReply(response) {
             logger.info("Protocol \(obdProtocol.description) is valid.")
             r100 = response
             return true
@@ -306,6 +379,10 @@ class ELM327 {
             logger.warning("Protocol \(obdProtocol.rawValue) did not return valid 0100 response.")
             return false
         }
+    }
+
+    private static func isClassicReply(_ lines: [String]) -> Bool {
+        lines.contains { $0.range(of: #"41\s*00"#, options: .regularExpression) != nil }
     }
 
     // MARK: - Adapter Initialization
@@ -437,6 +514,8 @@ class ELM327 {
         canProtocol = nil
         r100 = []
         lastProbeResponse = []
+        dialect = .classic
+        expectedRespondersOnUDS = []
         vehicleIdentifier = nil
         // A new connection is a new vehicle until proven otherwise: never let the previous
         // (possibly VIN-less) car's advisory evidence apply to this one.
@@ -491,6 +570,7 @@ class ELM327 {
 
     func getStatus() async throws -> Result<DecodeResult, DecodeError> {
         logger.info("Getting status")
+        if dialect == .onUDS { return .failure(.noData) }
         let statusCommand = OBDCommand.Mode1.status
         let statusResponse = try await sendCommand(statusCommand.properties.command)
         logger.debug("Status response: \(self.replyLogText(statusResponse))")
@@ -516,6 +596,7 @@ class ELM327 {
     ///   error ends the clear with nothing sent. `OBDService.clearTroubleCodes(on:)` binds the
     ///   clear to one vehicle link with it.
     func clearTroubleCodes(authorization: OBDWriteAuthorization? = nil) async throws {
+        guard dialect.supportsClearing else { throw OBDClearUnsupportedError() }
         let command = OBDCommand.Mode4.CLEAR_DTC
         let response: [String]
         if let authorization {
@@ -540,6 +621,7 @@ class ELM327 {
     }
 
     func requestVin() async -> String? {
+        if dialect == .onUDS { return await requestVinOnUDS() }
         let command = OBDCommand.Mode9.VIN
         guard let vinResponse = try? await sendCommand(command.properties.command) else {
             return nil
@@ -630,6 +712,7 @@ extension ELM327 {
     /// Get the supported PIDs
     /// - Returns: Array of supported PIDs
     func getSupportedPIDs() async -> [OBDCommand] {
+        if dialect == .onUDS { return await supportOnUDS().commands }
         let pidGetters = OBDCommand.pidGetters
         var supportedPIDs: [OBDCommand] = []
 
@@ -696,8 +779,8 @@ extension ELM327 {
 /// Renders reply lines for upper-layer logs (above the transport's own `OBDWireLog`).
 ///
 /// While the transport holds redaction, a reply to an ordinary command can be a manufacturer
-/// batch's late answer, so only a neutral summary is rendered. A reply that carries a VIN (`49 02`
-/// or `62 F1 90`, e.g. a late `0902` or `22F190` answer in another command's slot) is never
+/// batch's late answer, so only a neutral summary is rendered. A reply that carries a VIN (`49 02`,
+/// `62 F1 90` or `62 F8 02`, e.g. a late `0902` or `22F190` answer in another command's slot) is never
 /// rendered either: the same check as the wire log (`OBDWireLog.isIdentifying`). Error messages
 /// never embed reply text, held or not: they use `summary`.
 enum OBDReplyLogText {
@@ -789,20 +872,30 @@ public struct OBDInfo: Codable, Hashable {
     public var supportedPIDs: [OBDCommand]?
     public var obdProtocol: PROTOCOL?
     public var ecuMap: [UInt8: ECUID]?
-    /// CAN response headers that answered the functional `0100` (e.g. 7E8, 7E9).
+    /// CAN response headers that answered the functional `0100` (e.g. 7E8, 7E9), or `22F400` on
+    /// a J1979-2 car.
     public var responderHeaders: [String]?
+    /// Which diagnostic language the car proved. Nil only in values saved before it was recorded.
+    public var dialect: OBDDialect?
+    /// True when part of a J1979-2 car's list of supported data never arrived, so a reading
+    /// missing from `supportedPIDs` may still exist. Nil otherwise.
+    public var isSupportedDataPartial: Bool?
 
     public init(
         vin: String? = nil,
         supportedPIDs: [OBDCommand]? = nil,
         obdProtocol: PROTOCOL? = nil,
         ecuMap: [UInt8: ECUID]? = nil,
-        responderHeaders: [String]? = nil
+        responderHeaders: [String]? = nil,
+        dialect: OBDDialect? = nil,
+        isSupportedDataPartial: Bool? = nil
     ) {
         self.vin = vin
         self.supportedPIDs = supportedPIDs
         self.obdProtocol = obdProtocol
         self.ecuMap = ecuMap
         self.responderHeaders = responderHeaders
+        self.dialect = dialect
+        self.isSupportedDataPartial = isSupportedDataPartial
     }
 }
