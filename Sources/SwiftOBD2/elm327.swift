@@ -110,6 +110,15 @@ class ELM327 {
     /// The setup that is asking. An older setup that ends late never clears a newer one's.
     private var setupTryingOnUDS: UUID?
 
+    /// What came back when the car answered `0100` but not as a classic car, in a form that is safe
+    /// to keep: never enough to identify the car. Nil when the last setup didn't end that way.
+    private(set) var refusedProbeReply: String? {
+        get { refusedReplyLock.withLock { refusedReply } }
+        set { refusedReplyLock.withLock { refusedReply = newValue } }
+    }
+    private let refusedReplyLock = NSLock()
+    private var refusedReply: String?
+
     /// A valid `41 00` was seen during detection, so the car is classic whatever else fails.
     private var sawClassicReply = false
 
@@ -171,11 +180,15 @@ class ELM327 {
     ///     - `SetupError.peripheralNotFound` if the peripheral could not be found.
     ///     - `SetupError.ignitionOff` if the vehicle's ignition is not on.
     ///     - `SetupError.invalidProtocol` if the protocol is not recognized.
-    func setupVehicle(preferredProtocol: PROTOCOL?) async throws -> OBDInfo {
+    /// - Parameter mayAskOnUDS: Whether a car that fails as a classic car may be asked about J1979-2.
+    ///   False when the caller knows its cars are classic: a failed connection then ends at once.
+    func setupVehicle(preferredProtocol: PROTOCOL?, mayAskOnUDS: Bool = true) async throws -> OBDInfo {
         //        var obdProtocol: PROTOCOL?
         let setup = UUID()
         defer { onUDSSetupLock.withLock { if setupTryingOnUDS == setup { setupTryingOnUDS = nil } } }
-        let detectedProtocol = try await detectProtocol(preferredProtocol: preferredProtocol, setup: setup)
+        let detectedProtocol = try await detectProtocol(
+            preferredProtocol: preferredProtocol, mayAskOnUDS: mayAskOnUDS, setup: setup
+        )
         guard !comm.requiresStrictAddressingRecovery else {
             throw OEMAddressingGateError.addressingUnresolved
         }
@@ -245,18 +258,23 @@ class ELM327 {
     /// Detects the protocol the way classic cars need it, and only when that has failed asks the
     /// car whether it speaks J1979-2. A classic car that connects never notices the question, and
     /// one that doesn't still fails with its own error.
-    private func detectProtocol(preferredProtocol: PROTOCOL?, setup: UUID) async throws -> PROTOCOL {
+    private func detectProtocol(preferredProtocol: PROTOCOL?, mayAskOnUDS: Bool, setup: UUID) async throws -> PROTOCOL {
         let connection = comm.adapterConnection
         dialect = .classic
         sawClassicReply = false
         expectedRespondersOnUDS = []
         lastProbeResponse = []
+        refusedProbeReply = nil
         do {
             return try await detectClassicProtocol(preferredProtocol: preferredProtocol)
         } catch {
             try Self.rethrowCancellation(error)
+            // A setup whose link was replaced has nothing to say about the newer one.
+            if case ELM327Error.unsupportedDiagnosticDialect = error, comm.adapterConnection == connection {
+                refusedProbeReply = OBDReplyLogText.outline(lastProbeResponse, redactionHeld: isWireRedactionHeld)
+            }
             // A newer connection attempt may have taken the adapter over meanwhile.
-            guard !sawClassicReply, comm.adapterConnection == connection else { throw error }
+            guard mayAskOnUDS, !sawClassicReply, comm.adapterConnection == connection else { throw error }
             onUDSSetupLock.withLock { setupTryingOnUDS = setup }
             guard let found = try await detectOnUDS(
                 busAnswered: Self.containsFrame(lastProbeResponse), on: connection
@@ -398,6 +416,9 @@ class ELM327 {
     // MARK: - Adapter Initialization
 
     func connectToAdapter(timeout: TimeInterval, peripheral: CBPeripheral? = nil) async throws {
+        // An attempt that never reaches the car must not report an earlier one's reply, nor one
+        // an earlier setup still leaves while this link is being made.
+        defer { refusedProbeReply = nil }
         try await comm.connectAsync(timeout: timeout, peripheral: peripheral)
     }
 
@@ -524,6 +545,7 @@ class ELM327 {
         canProtocol = nil
         r100 = []
         lastProbeResponse = []
+        refusedProbeReply = nil
         dialect = .classic
         expectedRespondersOnUDS = []
         vehicleIdentifier = nil
@@ -796,6 +818,42 @@ extension ELM327 {
 enum OBDReplyLogText {
     static func render(_ lines: [String], redactionHeld: Bool) -> String {
         redactionHeld || OBDWireLog.isIdentifying(command: nil, lines: lines) ? summary(lines) : "\(lines)"
+    }
+
+    /// The start of each line, enough to tell a refusal and a late answer to an earlier request
+    /// apart, and never enough to hold a VIN. Only a whole diagnostic CAN frame (id `7xx` or
+    /// `18DA`/`18DB`, with a length that fits) is repeated: its id and length, then at most the
+    /// service and two bytes of a short reply, the service and one byte of a long one, and nothing
+    /// of its continuation lines. Of the rest, only the adapter's own status texts are.
+    static func outline(_ lines: [String], redactionHeld: Bool) -> String {
+        guard !redactionHeld, !OBDWireLog.isIdentifying(command: nil, lines: lines) else { return summary(lines) }
+        let shown = lines.prefix(4).map { frameStart($0) ?? statusText($0) ?? "other data" }
+        return shown.joined(separator: ", ") + (lines.count > shown.count ? ", \(lines.count - shown.count) more" : "")
+    }
+
+    private static func frameStart(_ line: String) -> String? {
+        let compact = line.uppercased().filter { !$0.isWhitespace }
+        let idLength = compact.hasPrefix("18DA") || compact.hasPrefix("18DB") ? 8 : 3
+        guard compact.isHex, idLength == 8 || compact.hasPrefix("7") else { return nil }
+        let id = compact.prefix(idLength), bytes = compact.dropFirst(idLength)
+        guard bytes.count >= 4, bytes.count <= 16, bytes.count.isMultiple(of: 2),
+              let length = bytes.prefix(2).last?.hexDigitValue else { return nil }
+        let kept: Int
+        switch bytes.first {
+        case "0" where length >= 1 && length <= 7 && bytes.count >= 2 + length * 2: kept = min(8, 2 + length * 2)
+        case "1" where bytes.count == 16: kept = 8
+        case "2": kept = 2
+        default: return nil
+        }
+        return "\(id) \(bytes.prefix(kept))" + (bytes.count > kept ? "…" : "")
+    }
+
+    private static func statusText(_ line: String) -> String? {
+        let text = line.uppercased().filter { $0.isLetter || $0 == " " }.trimmingCharacters(in: .whitespaces)
+        return [
+            "NO DATA", "SEARCHING", "UNABLE TO CONNECT", "BUS INIT", "BUS INIT ERROR", "BUS ERROR", "CAN ERROR",
+            "BUS BUSY", "BUFFER FULL", "DATA ERROR", "RX ERROR", "FB ERROR", "STOPPED", "ERROR", "OK",
+        ].contains(text) ? text : nil
     }
 
     /// How many lines came back, never what they said.

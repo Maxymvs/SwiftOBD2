@@ -48,6 +48,16 @@ final class J1979Dash2Tests: XCTestCase {
         }
     }
 
+    func testCarIsNotAskedWhenTheCallerKnowsItsCarsAreClassic() async throws {
+        let comm = ScriptedCar()
+        let service = OBDService(comm: comm, connectionType: .bluetooth)
+        do {
+            _ = try await service.initializeVehicle(.protocol6, mayAskOnUDS: false)
+            XCTFail("Unexpected success")
+        } catch {}
+        XCTAssertFalse(comm.sent.contains { $0.hasPrefix("22") }, "\(comm.sent)")
+    }
+
     func testCarOn29BitCANConnects() async throws {
         let comm = ScriptedCar(id: "18DAF110", protocolCommand: "ATSP7")
         comm.add("22F810", [0x62, 0xF8, 0x10, 0x01], id: "18DAF11D")

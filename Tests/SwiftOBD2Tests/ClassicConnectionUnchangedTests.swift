@@ -75,4 +75,57 @@ final class ClassicConnectionUnchangedTests: XCTestCase {
     func testCarThatRefusesModeOne() async {
         await assertFails(car(failures: [], then: "7E8037F0111", number: "A6"), with: "unsupportedDiagnosticDialect", sending: ["0100"])
     }
+
+    /// The cars in the garage are known to be classic: a failed connection sends exactly what it
+    /// did before J1979-2 support, and ends with the same error.
+    func testKnownClassicCarIsNeverAskedAboutJ1979Dash2() async {
+        let refused = car(failures: [], then: "7E8037F0111", number: "A6")
+        let silent = car(failures: [], then: "NO DATA", number: "A0")
+        for (respond, expected, sent) in [
+            (refused, "unsupportedDiagnosticDialect", ["0100"]),
+            (silent, "Error: No Data", ["0100", "0100", "0100", "ATSP0", "0100"]),
+        ] {
+            let comm = RecoveryWireComm(gate: OEMAddressingGate(), adapter: UUID())
+            comm.wire.respond = respond
+            let sut = ELM327(comm: comm)
+            do {
+                _ = try await sut.setupVehicle(preferredProtocol: .protocol6, mayAskOnUDS: false)
+                XCTFail("Unexpected success")
+            } catch { XCTAssertEqual(String(describing: error), expected) }
+            XCTAssertEqual(comm.wire.written.filter { $0 != "ATRV" }, sent)
+            XCTAssertFalse(sut.isTryingOnUDS)
+        }
+    }
+
+    // MARK: What is kept of a reply nobody expected
+
+    func testRefusedReplyIsKeptUntilTheNextSetup() async throws {
+        let comm = RecoveryWireComm(gate: OEMAddressingGate(), adapter: UUID())
+        comm.wire.respond = car(failures: ["7E8037F0111"], then: "7E8064100BE3FA812", number: "A6")
+        let sut = ELM327(comm: comm)
+        _ = try? await sut.setupVehicle(preferredProtocol: .protocol6, mayAskOnUDS: false)
+        XCTAssertEqual(sut.refusedProbeReply, "7E8 037F0111")
+        _ = try await sut.setupVehicle(preferredProtocol: .protocol6, mayAskOnUDS: false)
+        XCTAssertNil(sut.refusedProbeReply)
+    }
+
+    func testOutlineNeverHoldsAVIN() {
+        func outline(_ lines: [String]) -> String { OBDReplyLogText.outline(lines, redactionHeld: false) }
+        XCTAssertEqual(outline(["7E8 03 7F 01 12"]), "7E8 037F0112")
+        XCTAssertEqual(outline(["18DAF110037F0112"]), "18DAF110 037F0112")
+        XCTAssertEqual(outline(["SEARCHING...", "7E80641000011223344"]), "SEARCHING, 7E8 06410000…")
+        for unknown in ["1FMCU0GX0AUA12345", "ABCDEFGH", "7E8", "7E80", "7E80641", "7E8F43553047583041", "48 6B 10 41 00 BE 3F"] {
+            XCTAssertEqual(outline([unknown]), "other data", unknown)
+        }
+        XCTAssertEqual(outline(Array(repeating: "7E8037F0112", count: 6)).suffix(6), "2 more")
+
+        // A made-up VIN, whole and as continuation lines whose first line was lost.
+        let whole = ["7E8101449020131464D", "7E82143553047583041", "7E82255413132333435"]
+        XCTAssertEqual(outline(whole), "3 reply lines")
+        XCTAssertEqual(outline(Array(whole.dropFirst())), "7E8 21…, 7E8 22…")
+        // The same lines from an adapter that left the headers out.
+        XCTAssertEqual(outline(["2143553047583041", "2255413132333435", "1: 43 55 30"]),
+                       Array(repeating: "other data", count: 3).joined(separator: ", "))
+        XCTAssertEqual(OBDReplyLogText.outline(["7E8037F0112"], redactionHeld: true), "1 reply line")
+    }
 }

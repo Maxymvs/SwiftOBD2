@@ -145,12 +145,21 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     /// speaks J1979-2 and reads what it supports. A caller with a time limit may allow more then.
     public var isTryingOnUDS: Bool { elm327.isTryingOnUDS }
 
+    /// What the car sent when the last connection failed because it answered, but not as a classic
+    /// car: the start of each line, never enough to identify the car. Safe to keep in a log.
+    public var refusedProbeReply: String? { elm327.refusedProbeReply }
+
     /// Initiates the connection process to the OBD2 adapter and vehicle.
     ///
     /// - Parameter preferedProtocol: The optional OBD2 protocol to use (if supported).
+    /// - Parameter mayAskOnUDS: Whether a car that fails as a classic car may be asked about J1979-2.
+    ///   Pass false when every car this could be is known to be classic.
     /// - Returns: Information about the connected vehicle (`OBDInfo`).
     /// - Throws: Errors that might occur during the connection process.
-    public func startConnection(preferedProtocol: PROTOCOL? = nil, timeout: TimeInterval = 7, peripheral: CBPeripheral? = nil) async throws -> OBDInfo {
+    public func startConnection(
+        preferedProtocol: PROTOCOL? = nil, timeout: TimeInterval = 7, peripheral: CBPeripheral? = nil,
+        mayAskOnUDS: Bool = true
+    ) async throws -> OBDInfo {
         let compatibilityAttempt = compatibilityAttemptFence.begin()
         let adapter = elm327
         let bleManager = currentBLEManager
@@ -219,7 +228,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
                     managerAttempt: managerAttempt
                 )
             }
-            let vehicleInfo = try await initializeVehicle(preferedProtocol)
+            let vehicleInfo = try await initializeVehicle(preferedProtocol, mayAskOnUDS: mayAskOnUDS)
             try ensureCurrentCompatibilityAttempt(
                 compatibilityAttempt,
                 manager: bleManager,
@@ -274,8 +283,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     /// - Parameter preferedProtocol: The optional OBD2 protocol to use (if supported).
     /// - Returns: Information about the connected vehicle (`OBDInfo`).
     /// - Throws: Errors if the vehicle initialization process fails.
-    func initializeVehicle(_ preferedProtocol: PROTOCOL?) async throws -> OBDInfo {
-        let obd2info = try await elm327.setupVehicle(preferredProtocol: preferedProtocol)
+    func initializeVehicle(_ preferedProtocol: PROTOCOL?, mayAskOnUDS: Bool = true) async throws -> OBDInfo {
+        let obd2info = try await elm327.setupVehicle(preferredProtocol: preferedProtocol, mayAskOnUDS: mayAskOnUDS)
         return obd2info
     }
 
@@ -468,7 +477,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
 
     /// Reinitialize ELM327 after BLE auto-reconnect.
     /// BLE is already connected — only runs adapter init + vehicle setup.
-    public func reinitializeConnection(preferedProtocol: PROTOCOL? = nil) async throws -> OBDInfo {
+    public func reinitializeConnection(preferedProtocol: PROTOCOL? = nil, mayAskOnUDS: Bool = true) async throws -> OBDInfo {
         let compatibilityAttempt = compatibilityAttemptFence.begin()
         let adapter = elm327
         let bleManager = currentBLEManager
@@ -504,7 +513,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
                 )
             }
             connectionStage = .vehicleCommunication
-            let vehicleInfo = try await initializeVehicle(preferedProtocol)
+            let vehicleInfo = try await initializeVehicle(preferedProtocol, mayAskOnUDS: mayAskOnUDS)
             try ensureCurrentCompatibilityAttempt(
                 compatibilityAttempt,
                 manager: bleManager,
