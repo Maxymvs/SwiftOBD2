@@ -418,6 +418,7 @@ class ELM327 {
     func connectToAdapter(timeout: TimeInterval, peripheral: CBPeripheral? = nil) async throws {
         // An attempt that never reaches the car must not report an earlier one's reply, nor one
         // an earlier setup still leaves while this link is being made.
+        refusedProbeReply = nil
         defer { refusedProbeReply = nil }
         try await comm.connectAsync(timeout: timeout, peripheral: peripheral)
     }
