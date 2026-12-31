@@ -590,6 +590,7 @@ final class RecoveryWireComm: CommProtocol {
     let exchange: BLECommandExchange
     let wire: FakeAdapterWire
     let adapter: UUID
+    var adapterConnection = OBDAdapterConnectionSnapshot.none
 
     var requiresStrictAddressingRecovery: Bool { exchange.gate.requiresStrictRecovery(adapter) }
 
@@ -604,6 +605,13 @@ final class RecoveryWireComm: CommProtocol {
     func sendCommand(_ command: String, retries: Int) async throws -> [String] {
         try await exchange.send(command, retries: retries, responseTimeout: 0.5) { wire.target(adapter) }
     }
+
+    func forceAdapterReset() async throws -> Bool {
+        try await exchange.forceReset(target: wire.target(adapter))
+        return true
+    }
+
+    var receivedByteCount: Int? { exchange.processor.receivedByteCount }
 
     func disconnectPeripheral() {}
     func connectAsync(timeout: TimeInterval, peripheral: CBPeripheral?) async throws {}

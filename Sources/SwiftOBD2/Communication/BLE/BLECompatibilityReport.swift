@@ -91,9 +91,37 @@ public struct AdapterSetupFailure: LocalizedError, Codable, Equatable, Sendable 
     public let reason: Reason
     public let elapsedMilliseconds: Int
     public let attempt: Int
+    /// Bytes the adapter had sent on this connection: a silent adapter from a flooded one.
+    public let receivedBytes: Int?
+    /// The failure came after setup had already forced a reset and started over.
+    public let afterForcedReset: Bool?
+
+    /// Whether a forced reset may get past this: the link works, but the adapter answered
+    /// nothing usable. A failed write or a lost link needs a new connection instead.
+    var mayClearWithReset: Bool {
+        switch reason {
+        case .timeout, .unexpectedReply, .noData, .transport: return true
+        case .write, .disconnected: return false
+        }
+    }
+
+    public init(
+        command: Command, reason: Reason, elapsedMilliseconds: Int, attempt: Int,
+        receivedBytes: Int? = nil, afterForcedReset: Bool? = nil
+    ) {
+        self.command = command
+        self.reason = reason
+        self.elapsedMilliseconds = elapsedMilliseconds
+        self.attempt = attempt
+        self.receivedBytes = receivedBytes
+        self.afterForcedReset = afterForcedReset
+    }
 
     public var errorDescription: String? {
-        "\(command.rawValue) setup failed (\(reason.rawValue), attempt \(attempt), \(elapsedMilliseconds) ms)"
+        var details = "\(reason.rawValue), attempt \(attempt), \(elapsedMilliseconds) ms"
+        if let receivedBytes { details += ", \(receivedBytes) bytes" }
+        if afterForcedReset == true { details += ", after reset" }
+        return "\(command.rawValue) setup failed (\(details))"
     }
 }
 
@@ -107,6 +135,9 @@ public struct BLECompatibilityReport: Codable, Equatable, Sendable {
     public let subscription: BLESubscriptionStatus
     public let failure: BLECompatibilityFailure?
     public let setupFailure: AdapterSetupFailure?
+    /// True when another app on this iPhone was probably connected to the adapter too. See
+    /// `BLESharedAdapterDetector`.
+    public let sharedWithAnotherApp: Bool?
     public let capturedAt: Date
 
     public init(
@@ -117,6 +148,7 @@ public struct BLECompatibilityReport: Codable, Equatable, Sendable {
         subscription: BLESubscriptionStatus,
         failure: BLECompatibilityFailure?,
         setupFailure: AdapterSetupFailure? = nil,
+        sharedWithAnotherApp: Bool? = nil,
         capturedAt: Date = Date()
     ) {
         self.profileID = profileID
@@ -126,6 +158,7 @@ public struct BLECompatibilityReport: Codable, Equatable, Sendable {
         self.subscription = subscription
         self.failure = failure
         self.setupFailure = setupFailure
+        self.sharedWithAnotherApp = sharedWithAnotherApp
         self.capturedAt = capturedAt
     }
 }
@@ -137,6 +170,7 @@ extension BLECompatibilityReport {
         subscription: BLESubscriptionStatus,
         failure: BLECompatibilityFailure? = nil,
         setupFailure: AdapterSetupFailure? = nil,
+        sharedWithAnotherApp: Bool? = nil,
         capturedAt: Date = Date()
     ) {
         self.init(
@@ -147,6 +181,7 @@ extension BLECompatibilityReport {
             subscription: subscription,
             failure: failure,
             setupFailure: setupFailure,
+            sharedWithAnotherApp: sharedWithAnotherApp,
             capturedAt: capturedAt
         )
     }

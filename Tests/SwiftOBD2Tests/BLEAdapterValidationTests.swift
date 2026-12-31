@@ -373,6 +373,8 @@ final class BLEAdapterBindingCacheTests: XCTestCase {
             validation: validation
         ))
         XCTAssertTrue(cache.hasCurrentValidatedRecord(forPeripheralID: "peripheral-a"))
+        XCTAssertEqual(cache.validatedServiceUUID(forPeripheralID: "peripheral-a"), "ABCD")
+        XCTAssertNil(cache.validatedServiceUUID(forPeripheralID: "peripheral-b"))
         XCTAssertEqual(
             cache.record(forPeripheralID: "peripheral-a", fingerprint: fingerprint)?.profileID,
             BLEAdapterProfile.inferredProfileID

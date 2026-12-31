@@ -216,6 +216,7 @@ class OBDMessageProcessor {
     private var legacyFraming: Bool?
     private var promptGeneration = 0
     private var linkGeneration = 0
+    private var linkByteCount = 0
     /// When a resynchronization first found every probe unanswered on this dirty stream, on
     /// `clock`. Nil whenever that isn't known to be the case.
     private var probesExhaustedAt: TimeInterval?
@@ -333,6 +334,30 @@ class OBDMessageProcessor {
             return true
         }
     }
+
+    /// Starts over after a forced reset's banner arrived in `token`'s slot; what is buffered
+    /// behind it is dropped with the rest. False when the link was reset meanwhile. ECU replies
+    /// already owed keep their own record.
+    func acceptResetBanner(for token: RequestToken) -> Bool {
+        lock.withLock {
+            guard pendingRequest?.generation == token.generation else { return false }
+            buffer.removeAll()
+            streamDirty = false
+            resynchronizing = false
+            staleByteCount = 0
+            discardThroughNextPrompt = false
+            unanswered.removeAll()
+            lateResponses.removeAll()
+            endExchangeLocked()
+            lastAbandonedCommand = nil
+            probesExhaustedAt = nil
+            legacyFraming = nil
+            return true
+        }
+    }
+
+    /// Bytes received since this link started: tells a silent adapter from a flooded one.
+    var receivedByteCount: Int { lock.withLock { linkByteCount } }
 
     /// Must be called with `lock` held.
     private func markDirtyLocked(unanswered command: String?) {
@@ -713,6 +738,7 @@ class OBDMessageProcessor {
     func processReceivedData(_ data: Data) {
         lock.lock()
         lastByteAt = clock()
+        linkByteCount += data.count
         buffer.append(data)
         dropLeadingSeparatorsLocked()
         let delivery = drainLocked()
@@ -1030,6 +1056,7 @@ class OBDMessageProcessor {
         }
         currentGeneration += 1
         linkGeneration += 1
+        linkByteCount = 0
         pendingRequest = nil
         buffer.removeAll()
         streamDirty = false

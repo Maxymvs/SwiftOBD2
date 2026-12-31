@@ -352,6 +352,80 @@ struct BLECommandExchange {
         }
     }
 
+    // MARK: Forced reset
+
+    /// How long each write of a forced reset waits for the banner.
+    static let forcedResetWindow: TimeInterval = 1.5
+
+    /// Unblocks an adapter whose stream can't be proven in sync, connection setup only.
+    ///
+    /// Some adapters keep the last connection's output and send it on the next one. The proof
+    /// `send` insists on may never come from such an adapter, so an ordinary `ATZ` would never be
+    /// written, although the reset is what clears it. This writes `ATZ` without the proof and
+    /// discards everything until a reset banner. The first write may only interrupt a busy
+    /// adapter, so it is written at most twice. `STOPPED` doesn't cut the wait short: it may be
+    /// a leftover with the banner right behind it.
+    ///
+    /// It proves nothing about the adapter: `ATI` prints the same banner, and a late one can come
+    /// from the last connection. So the addressing gate never sees the answer, and the caller
+    /// must follow with an ordinary `ATZ` on the unblocked stream.
+    ///
+    /// `target` is resolved once: a link that changes meanwhile ends this instead of having its
+    /// new adapter reset.
+    func forceReset(target: Target) async throws {
+        try Task.checkCancellation()
+        let command = OEMAddressingGate.reset
+        let started = now()
+        // Between two slots a complete response waits for the next one instead of being dropped:
+        // the banner often comes right behind the last leftover.
+        processor.beginResynchronization()
+        defer { processor.endResynchronization() }
+
+        for _ in 1...2 {
+            try target.revalidate()
+            try gate.check(command, peripheral: target.peripheralID)
+            let windowEnd = now() + Self.forcedResetWindow
+            var token = processor.beginProbeRequest(command: command)
+            gate.noteWillSend(command, peripheral: target.peripheralID)
+            do {
+                try await target.write(command, windowEnd)
+            } catch {
+                processor.abandonRequest(token)
+                throw error
+            }
+            wireLog.record(.sent(command: command), policy: .full)
+
+            window: while true {
+                var lines: [String]
+                do {
+                    lines = try await processor.awaitResponse(for: token, deadline: windowEnd)
+                } catch let error as BLEManagerError where error == .noData {
+                    lines = [] // Someone else's `NO DATA`.
+                } catch let error as BLEMessageProcessorError where error == .responseTimeout {
+                    break window
+                }
+                let answer = Self.answerLines(to: command, from: lines)
+                if OEMAddressingGate.isResetBanner(answer) {
+                    try target.revalidate()
+                    guard processor.acceptResetBanner(for: token) else {
+                        throw BLEMessageProcessorError.staleRequestToken
+                    }
+                    wireLog.record(.answered(command: command, lines: answer, elapsed: now() - started), policy: .full)
+                    return
+                }
+                guard now() < windowEnd else { break window }
+                try target.revalidate()
+                token = processor.continueProbeRequest()
+            }
+        }
+        wireLog.record(
+            .failed(command: command, attempts: 2, outcome: .timeout,
+                    detail: "no reset banner", elapsed: now() - started),
+            policy: .full
+        )
+        throw BLEMessageProcessorError.responseTimeout
+    }
+
     // MARK: Stream ownership
 
     /// Whether an earlier command's answer may still arrive. See `OBDMessageProcessor`.
