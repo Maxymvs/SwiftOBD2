@@ -111,6 +111,15 @@ protocol CommProtocol {
         listenDeadline: TimeInterval
     ) async throws -> [String]
 
+    /// One attempt of `sendCommandTransaction` for a question whose silence says nothing about the
+    /// channel; the transaction counterpart of `sendOptionalCommand`.
+    func sendOptionalCommandTransaction(
+        _ command: String,
+        responseTimeout: TimeInterval?,
+        shouldContinueListening: @escaping @Sendable ([String]) -> Bool,
+        listenDeadline: TimeInterval
+    ) async throws -> [String]
+
     // MARK: - Exclusive command channel (opt-in, manufacturer batches only)
 
     /// Runs `body` with the transport's command mutex held for its whole duration, handing it a
@@ -207,6 +216,18 @@ extension CommProtocol {
             retries: retries,
             shouldContinueListening: shouldContinueListening,
             listenDeadline: listenDeadline
+        )
+    }
+
+    func sendOptionalCommandTransaction(
+        _ command: String,
+        responseTimeout: TimeInterval?,
+        shouldContinueListening: @escaping @Sendable ([String]) -> Bool,
+        listenDeadline: TimeInterval
+    ) async throws -> [String] {
+        try await sendCommandTransaction(
+            command, retries: 1, responseTimeout: responseTimeout,
+            shouldContinueListening: shouldContinueListening, listenDeadline: listenDeadline
         )
     }
 

@@ -228,6 +228,7 @@ public struct VehicleReadinessAssessment: Sendable, Equatable {
     /// ``DTCStatusReadResult`` case — additions there are compile-visible here.
     public enum StatusUnavailable: Sendable, Equatable {
         case notAttempted
+        case unsupportedFormat
         case noResponse
         case invalidResponse
         case transportFailure(DTCTransportFailure)
@@ -275,6 +276,8 @@ public struct VehicleReadinessAssessment: Sendable, Equatable {
         switch statusRead {
         case .notAttempted:
             self.init(verdict: .undetermined(.statusNotRead(.notAttempted)), undeterminedResponders: [])
+        case .unsupportedFormat:
+            self.init(verdict: .undetermined(.statusNotRead(.unsupportedFormat)), undeterminedResponders: [])
         case .noResponse:
             self.init(verdict: .undetermined(.statusNotRead(.noResponse)), undeterminedResponders: [])
         case .invalidResponse:

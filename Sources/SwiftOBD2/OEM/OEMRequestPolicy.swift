@@ -33,9 +33,9 @@ public enum OEMRequestPolicy {
         .qualifiedBMWExtended,
     ])
 
-    /// Identifiers never read through this path. F190 is the VIN, which is personal data and is
+    /// Identifiers never read through this path. F190 and F802 (J1979-2) are the VIN, which is personal data and is
     /// read (once, functionally) by connection setup instead.
-    public static let deniedDataIdentifiers: Set<UInt16> = [0xF190]
+    public static let deniedDataIdentifiers: Set<UInt16> = [0xF190, 0xF802]
 
     /// Throws unless every request in the batch is allowed. Order of checks: shape, target,
     /// identifiers.

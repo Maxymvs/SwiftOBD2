@@ -66,7 +66,7 @@ extension OBDService {
     @MainActor
     private func isManufacturerQualified(for target: OEMTarget, on link: OBDVehicleLink) -> Bool {
         guard connectionState == .connectedToVehicle, let connection = manufacturerDataConnection,
-              connection.link == link, qualifiedSession(for: target, on: connection) != nil else { return false }
+              connection.dialect == .classic, connection.link == link, qualifiedSession(for: target, on: connection) != nil else { return false }
         return vehicleLink == link
     }
 
@@ -128,7 +128,10 @@ extension OBDService {
         guard connectionState == .connectedToVehicle,
               let connection = manufacturerDataConnection else { return notStarted(.notConnected) }
         let target = batch.module.target
-        guard target.supportsProtocol(connection.obdProtocol) else { return notStarted(.unsupportedProtocol) }
+        // A batch ends by proving the adapter restored with `0100`, which a J1979-2 car doesn't answer.
+        guard connection.dialect == .classic, target.supportsProtocol(connection.obdProtocol) else {
+            return notStarted(.unsupportedProtocol)
+        }
         // The batch was validated when it was built; check again at the point of sending.
         do {
             try OEMRequestPolicy.validate(target: target, commands: batch.commands)

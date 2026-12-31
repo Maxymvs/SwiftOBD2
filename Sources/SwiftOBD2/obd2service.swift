@@ -80,7 +80,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     }
 
     /// The internal ELM327 object responsible for direct adapter interaction.
-    private var elm327: ELM327
+    private(set) var elm327: ELM327
 
     private var cancellables = Set<AnyCancellable>()
     private var compatibilityReportCancellable: AnyCancellable?
@@ -141,12 +141,25 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         }
     }
 
+    /// True while a connection attempt, having failed as a classic car, asks the car whether it
+    /// speaks J1979-2 and reads what it supports. A caller with a time limit may allow more then.
+    public var isTryingOnUDS: Bool { elm327.isTryingOnUDS }
+
+    /// What the car sent when the last connection failed because it answered, but not as a classic
+    /// car: the start of each line, never enough to identify the car. Safe to keep in a log.
+    public var refusedProbeReply: String? { elm327.refusedProbeReply }
+
     /// Initiates the connection process to the OBD2 adapter and vehicle.
     ///
     /// - Parameter preferedProtocol: The optional OBD2 protocol to use (if supported).
+    /// - Parameter mayAskOnUDS: Whether a car that fails as a classic car may be asked about J1979-2.
+    ///   Pass false when every car this could be is known to be classic.
     /// - Returns: Information about the connected vehicle (`OBDInfo`).
     /// - Throws: Errors that might occur during the connection process.
-    public func startConnection(preferedProtocol: PROTOCOL? = nil, timeout: TimeInterval = 7, peripheral: CBPeripheral? = nil) async throws -> OBDInfo {
+    public func startConnection(
+        preferedProtocol: PROTOCOL? = nil, timeout: TimeInterval = 7, peripheral: CBPeripheral? = nil,
+        mayAskOnUDS: Bool = true
+    ) async throws -> OBDInfo {
         let compatibilityAttempt = compatibilityAttemptFence.begin()
         let adapter = elm327
         let bleManager = currentBLEManager
@@ -215,7 +228,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
                     managerAttempt: managerAttempt
                 )
             }
-            let vehicleInfo = try await initializeVehicle(preferedProtocol)
+            let vehicleInfo = try await initializeVehicle(preferedProtocol, mayAskOnUDS: mayAskOnUDS)
             try ensureCurrentCompatibilityAttempt(
                 compatibilityAttempt,
                 manager: bleManager,
@@ -270,8 +283,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     /// - Parameter preferedProtocol: The optional OBD2 protocol to use (if supported).
     /// - Returns: Information about the connected vehicle (`OBDInfo`).
     /// - Throws: Errors if the vehicle initialization process fails.
-    func initializeVehicle(_ preferedProtocol: PROTOCOL?) async throws -> OBDInfo {
-        let obd2info = try await elm327.setupVehicle(preferredProtocol: preferedProtocol)
+    func initializeVehicle(_ preferedProtocol: PROTOCOL?, mayAskOnUDS: Bool = true) async throws -> OBDInfo {
+        let obd2info = try await elm327.setupVehicle(preferredProtocol: preferedProtocol, mayAskOnUDS: mayAskOnUDS)
         return obd2info
     }
 
@@ -464,7 +477,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
 
     /// Reinitialize ELM327 after BLE auto-reconnect.
     /// BLE is already connected — only runs adapter init + vehicle setup.
-    public func reinitializeConnection(preferedProtocol: PROTOCOL? = nil) async throws -> OBDInfo {
+    public func reinitializeConnection(preferedProtocol: PROTOCOL? = nil, mayAskOnUDS: Bool = true) async throws -> OBDInfo {
         let compatibilityAttempt = compatibilityAttemptFence.begin()
         let adapter = elm327
         let bleManager = currentBLEManager
@@ -500,7 +513,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
                 )
             }
             connectionStage = .vehicleCommunication
-            let vehicleInfo = try await initializeVehicle(preferedProtocol)
+            let vehicleInfo = try await initializeVehicle(preferedProtocol, mayAskOnUDS: mayAskOnUDS)
             try ensureCurrentCompatibilityAttempt(
                 compatibilityAttempt,
                 manager: bleManager,
@@ -581,15 +594,18 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     /// - Throws: Errors that might occur during the request process.
     public func requestPIDs(_ commands: [OBDCommand], unit: MeasurementUnit, retries: Int = 3) async throws -> [OBDCommand: MeasurementResult] {
         let boundedRetries = max(1, retries)
+        if elm327.dialect == .onUDS {
+            return try await requestPIDsOnUDS(commands, unit: unit, retries: boundedRetries)
+        }
         // Some fuel trims carry an optional second bank. A combined reply has no length
         // for each PID, so that bank's value could look like the next PID. Read those
         // trims singly unless this vehicle's oxygen-sensor layout is known.
-        guard commands.count > 1, commands.contains(where: Self.hasOptionalTrimByte) else {
+        guard commands.count > 1, commands.contains(where: \.hasOptionalTrimByte) else {
             return try await requestPIDGroup(commands, unit: unit, retries: boundedRetries)
         }
 
-        let fixedWidth = commands.filter { !Self.hasOptionalTrimByte($0) }
-        let individualTrims = commands.filter(Self.hasOptionalTrimByte).map { [$0] }
+        let fixedWidth = commands.filter { !$0.hasOptionalTrimByte }
+        let individualTrims = commands.filter(\.hasOptionalTrimByte).map { [$0] }
         let groups = (fixedWidth.isEmpty ? [] : [fixedWidth]) + individualTrims
         var readings: [OBDCommand: MeasurementResult] = [:]
         var anyGroupAnswered = false
@@ -634,16 +650,6 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         return results
     }
 
-    private static func hasOptionalTrimByte(_ command: OBDCommand) -> Bool {
-        switch command {
-        case .mode1(.shortFuelTrim1), .mode1(.longFuelTrim1), .mode1(.shortFuelTrim2), .mode1(.longFuelTrim2),
-             .mode1(.shortO2TrimB1), .mode1(.longO2TrimB1), .mode1(.shortO2TrimB2), .mode1(.longO2TrimB2):
-            return true
-        default:
-            return false
-        }
-    }
-
     /// Decodes the reply to a batched Mode 01 request. Nil when no responder answered `41`.
     ///
     /// Only a positive Mode 01 response is decoded, and inside it only the PIDs it echoes
@@ -669,6 +675,9 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     ///  - Returns: The raw response from the vehicle.
     ///  - Throws: Errors that might occur during the request process.
     public func sendCommand(_ command: OBDCommand) async throws -> Result<DecodeResult, DecodeError> {
+        if elm327.dialect == .onUDS, OBDResponseOwnership.request(command.properties.command) != nil {
+            return try await sendCommandOnUDS(command)
+        }
         do {
             let response = try await sendCommandInternal(command.properties.command, retries: 3)
             return try Self.decodeCommandResponse(response, command: command, parser: elm327.canProtocol)
@@ -743,6 +752,15 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         elm327.unsupportedServiceStore = store
     }
 
+    /// Demo/simulator only: whether the mock car is classic or speaks only J1979-2. Set it before
+    /// connecting. Ignored for real transports.
+    @discardableResult
+    public func setMockDialect(_ dialect: OBDDialect) -> Bool {
+        guard let mock = elm327.commManager as? MOCKComm else { return false }
+        mock.ecuSettings.dialect = dialect
+        return true
+    }
+
     /// Demo/simulator only: which DTC scenario the mock transport answers with. Ignored for real
     /// transports, so demo mode can exercise the clean and pending-only paths that the old
     /// always-two-codes mock hid.
@@ -761,6 +779,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     public func clearTroubleCodes() async throws {
         do {
             try await elm327.clearTroubleCodes()
+        } catch let error as OBDClearUnsupportedError {
+            throw error
         } catch {
             throw OBDServiceError.clearFailed(underlyingError: error)
         }
@@ -785,6 +805,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
                 authorization: vehicleLinkRecord.authorization(for: link, adapter: adapter)
             )
         } catch let error as OBDVehicleLinkError {
+            throw error
+        } catch let error as OBDClearUnsupportedError {
             throw error
         } catch {
             throw OBDServiceError.clearFailed(underlyingError: error)
@@ -828,6 +850,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     }
 
     public func sendCommandInternal(_ message: String, retries: Int) async throws -> [String] {
+        try checkRawCommandOnUDS(message)
         do {
             return try await elm327.sendCommand(message, retries: retries)
         } catch {
@@ -838,6 +861,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     /// A raw command with a longer wait for the adapter's answer, for slow module exchanges.
     /// Bluetooth honors `responseTimeout`; other transports use their own read window.
     public func sendCommandInternal(_ message: String, retries: Int, responseTimeout: TimeInterval) async throws -> [String] {
+        try checkRawCommandOnUDS(message)
         do {
             return try await elm327.sendCommand(message, retries: retries, responseTimeout: responseTimeout)
         } catch {
@@ -864,6 +888,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         continueListeningWhile: @escaping @Sendable ([String]) -> Bool,
         listenDeadline: TimeInterval
     ) async throws -> [String] {
+        try checkRawCommandOnUDS(message)
         do {
             return try await elm327.sendCommandTransaction(
                 message,
@@ -986,6 +1011,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
     struct ManufacturerDataConnection {
         let link: OBDVehicleLink
         let obdProtocol: PROTOCOL?
+        let dialect: OBDDialect
         let adapterConnection: OBDAdapterConnectionSnapshot
         let transport: CommProtocol
         let authorization: OBDWriteAuthorization
@@ -997,6 +1023,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         return ManufacturerDataConnection(
             link: entry.link,
             obdProtocol: entry.obdProtocol,
+            dialect: adapter.dialect,
             adapterConnection: entry.connection,
             transport: adapter.commManager,
             authorization: vehicleLinkRecord.authorization(for: entry.link, adapter: adapter)

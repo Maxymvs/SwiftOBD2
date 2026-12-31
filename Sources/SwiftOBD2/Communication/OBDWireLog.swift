@@ -305,12 +305,12 @@ public enum OBDReplyPrivacy {
 
     static func hasRawVINMarker(_ lines: [String]) -> Bool {
         let text = compact(lines.joined())
-        return text.contains("4902") || text.contains("62F190")
+        return text.contains("4902") || text.contains("62F190") || text.contains("62F802")
     }
 
     static func compact(_ text: String) -> String {
         text.filter { !$0.isWhitespace }.uppercased()
     }
 
-    private static let vinRequests: Set<String> = ["0902", "22F190"]
+    private static let vinRequests: Set<String> = ["0902", "22F190", "22F802"]
 }

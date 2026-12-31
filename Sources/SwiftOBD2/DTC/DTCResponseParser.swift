@@ -231,6 +231,39 @@ enum DTCResponseParser {
     private static let clearPositiveByte: UInt8 = 0x44
     private static let clearRequestByte: UInt8 = 0x04
 
+    // MARK: - J1979-2 framing
+
+    /// One buffered CAN read as complete messages per module, for services this parser doesn't
+    /// decode itself. A nil message was damaged.
+    enum CANMessageRead {
+        case silent
+        /// Bytes arrived, but not one module's address could be read.
+        case unusable
+        case responders([(address: ECUAddress, messages: [[UInt8]?])])
+    }
+
+    static func canMessages(lines: [String], family: DTCProtocolFamily) -> CANMessageRead {
+        let hexLines = sanitize(lines).hexLines
+        guard !hexLines.isEmpty else { return .silent }
+        guard family.isCAN else { return .unusable }
+        let grouping = group(hexLines, family: family)
+        guard !grouping.order.isEmpty else { return .unusable }
+        return .responders(grouping.order.map { address in
+            guard !grouping.damaged.contains(address) else { return (address, [nil]) }
+            let frames = grouping.frames[address] ?? []
+            // Up to seven bytes fit a single frame, so a shorter "first frame" is a damaged one.
+            let hasImpossibleLength = frames.contains { frame in
+                frame.count >= 2 && frame[0] & 0xF0 == 0x10 && (Int(frame[0] & 0x0F) << 8 | Int(frame[1])) < 8
+            }
+            guard !hasImpossibleLength else { return (address, [nil]) }
+            let messages = canMessages(frames).map { message -> [UInt8]? in
+                guard case let .payload(bytes) = message else { return nil }
+                return bytes
+            }
+            return (address, messages)
+        })
+    }
+
     // MARK: - Line sanitising
 
     /// Compacted, uppercased hex lines plus whether the adapter reported `NO DATA`.

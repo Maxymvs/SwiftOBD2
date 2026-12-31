@@ -1668,11 +1668,42 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         shouldContinueListening: @escaping @Sendable ([String]) -> Bool,
         listenDeadline: TimeInterval
     ) async throws -> [String] {
+        try await transaction(
+            command, retries: retries, responseTimeout: responseTimeout, isOptional: false,
+            shouldContinueListening: shouldContinueListening, listenDeadline: listenDeadline
+        )
+    }
+
+    /// Like `sendOptionalCommand`: only terminal channel failures reach the compatibility report.
+    func sendOptionalCommandTransaction(
+        _ command: String,
+        responseTimeout: TimeInterval?,
+        shouldContinueListening: @escaping @Sendable ([String]) -> Bool,
+        listenDeadline: TimeInterval
+    ) async throws -> [String] {
+        try await transaction(
+            command, retries: 1, responseTimeout: responseTimeout, isOptional: true,
+            shouldContinueListening: shouldContinueListening, listenDeadline: listenDeadline
+        )
+    }
+
+    private func transaction(
+        _ command: String,
+        retries: Int,
+        responseTimeout: TimeInterval?,
+        isOptional: Bool,
+        shouldContinueListening: @escaping @Sendable ([String]) -> Bool,
+        listenDeadline: TimeInterval
+    ) async throws -> [String] {
         let compatibilityAttempt = compatibilityLock.withLock { activeCompatibilityAttempt }
+        func publish(_ error: Error) {
+            if isOptional, Self.optionalCommandFailure(for: error) == nil { return }
+            publishCommandFailure(error, attempt: compatibilityAttempt)
+        }
         let acquired = await commandSemaphore.wait()
         guard acquired else {
             let error = CancellationError()
-            publishCommandFailure(error, attempt: compatibilityAttempt)
+            publish(error)
             throw error
         }
         defer { commandSemaphore.signal() }
@@ -1701,7 +1732,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
                 try commandTarget(expectedPeripheralID: nil, authorization: nil)
             }
         } catch {
-            publishCommandFailure(error, attempt: compatibilityAttempt)
+            publish(error)
             throw error
         }
     }

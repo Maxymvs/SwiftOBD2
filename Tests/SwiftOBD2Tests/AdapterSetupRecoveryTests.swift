@@ -127,6 +127,7 @@ final class AdapterSetupRecoveryTests: XCTestCase {
             _ = try await ELM327(comm: comm).setupVehicle(preferredProtocol: .protocol6)
             XCTFail("Unexpected success")
         } catch ELM327Error.unsupportedDiagnosticDialect {}
-        XCTAssertEqual(comm.wire.written, ["0100"])
+        // Then only the J1979-2 question: here even its protocol commands aren't acknowledged.
+        XCTAssertEqual(comm.wire.written, ["0100", "ATDPN", "ATSP6", "ATSP7"])
     }
 }
