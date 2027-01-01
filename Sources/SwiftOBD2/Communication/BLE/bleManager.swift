@@ -187,6 +187,13 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         }
     }
 
+    private var mayForceReset: Bool {
+        compatibilityLock.withLock {
+            sharedAdapterAttempt != activeCompatibilityAttempt
+                || !(sharedAdapter.isShared || sharedAdapter.isUnclear)
+        }
+    }
+
     /// Call right before every `connect`: afterwards our own link hides the other app's.
     private func noteWillConnect(to peripheral: CBPeripheral, attempt: UInt64) {
         let customService = bindingCache.validatedServiceUUID(forPeripheralID: peripheral.identifier.uuidString)
@@ -1573,8 +1580,9 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     ///
     /// Never with another app on the adapter: its replies are what blocks setup, so a reset
     /// clears nothing, breaks that app's session, and two apps doing it keep resetting each other.
+    /// Nor when that can't be told yet: the next retry can.
     func forceAdapterReset() async throws -> Bool {
-        guard sharedWithAnotherApp != true else { return false }
+        guard mayForceReset else { return false }
         let compatibilityAttempt = compatibilityLock.withLock { activeCompatibilityAttempt }
         let acquired = await commandSemaphore.wait()
         guard acquired else { throw CancellationError() }

@@ -23,8 +23,14 @@ final class BLESharedAdapterDetectorTests: XCTestCase {
         detector.ownLinkEnded(adapter, now: 20)
         detector.willConnect(to: adapter, isSystemConnected: true, isOwnLink: false, now: 20.3)
         XCTAssertFalse(detector.isShared, "iOS may not have dropped our link yet")
+        XCTAssertTrue(detector.isUnclear, "or another app joined while we were connected: no forced reset")
         detector.willConnect(to: adapter, isSystemConnected: true, isOwnLink: false, now: 23)
         XCTAssertTrue(detector.isShared, "the first automatic retry, 3 s later, can tell")
+        XCTAssertFalse(detector.isUnclear)
+
+        detector.ownLinkEnded(adapter, now: 30)
+        detector.willConnect(to: adapter, isSystemConnected: false, isOwnLink: false, now: 30.3)
+        XCTAssertFalse(detector.isShared || detector.isUnclear, "not listed: nobody else, reset allowed")
     }
 
     func testAnImmediateRetryKeepsWhatWasKnown() {
