@@ -175,6 +175,45 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     /// advances the compatibility generation. It never authorizes setup or a
     /// late didConnect callback for the cancelled attempt.
     private var requestedTeardown = BLERequestedTeardownState()
+    private var sharedAdapter = BLESharedAdapterDetector()
+    /// The attempt `sharedAdapter` last looked for. It says nothing about any other: that one
+    /// may be for another adapter, or have failed before it got to connect.
+    private var sharedAdapterAttempt: UInt64?
+
+    /// For the current attempt's report: true, or nil when nothing suggests another app.
+    private var sharedWithAnotherApp: Bool? {
+        compatibilityLock.withLock {
+            sharedAdapterAttempt == activeCompatibilityAttempt && sharedAdapter.isShared ? true : nil
+        }
+    }
+
+    private var mayForceReset: Bool {
+        compatibilityLock.withLock {
+            sharedAdapterAttempt != activeCompatibilityAttempt
+                || !(sharedAdapter.isShared || sharedAdapter.isUnclear)
+        }
+    }
+
+    /// Call right before every `connect`: afterwards our own link hides the other app's.
+    private func noteWillConnect(to peripheral: CBPeripheral, attempt: UInt64) {
+        let customService = bindingCache.validatedServiceUUID(forPeripheralID: peripheral.identifier.uuidString)
+        let services = peripheralScanner.supportedServices + (customService.map { [CBUUID(string: $0)] } ?? [])
+        let isSystemConnected = centralManager
+            .retrieveConnectedPeripherals(withServices: services)
+            .contains { $0.identifier == peripheral.identifier }
+        let isShared = compatibilityLock.withLock {
+            sharedAdapter.willConnect(
+                to: peripheral.identifier, isSystemConnected: isSystemConnected,
+                isOwnLink: peripheral.state != .disconnected, now: ProcessInfo.processInfo.systemUptime
+            )
+            sharedAdapterAttempt = attempt
+            return sharedAdapter.isShared
+        }
+        guard isShared else { return }
+        obdWarning("Another app is probably connected to this adapter", category: .bluetooth)
+        // Now, so a failure before the next stage carries it too.
+        publishCompatibilityReport(stage: .discovery, subscription: .notRequested, attempt: attempt)
+    }
 
     var currentCompatibilityReport: BLECompatibilityReport? {
         compatibilityLock.withLock { compatibilityReportStorage }
@@ -298,7 +337,8 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             binding: binding,
             stage: stage,
             subscription: subscription,
-            failure: failure
+            failure: failure,
+            sharedWithAnotherApp: sharedWithAnotherApp
         )
         compatibilityLock.withLock {
             guard activeCompatibilityAttempt == attempt,
@@ -430,7 +470,8 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
                 subscription: failure == .notificationSubscriptionFailed
                     ? .failed
                     : compatibilityReportStorage?.subscription ?? .notRequested,
-                failure: failure
+                failure: failure,
+                sharedWithAnotherApp: sharedWithAnotherApp
             )
             compatibilityReportStorage = report
             compatibilitySubject.send(report)
@@ -570,7 +611,8 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             let report = BLECompatibilityReport(
                 profileID: current.profileID, profileVersion: current.profileVersion, source: current.source,
                 stage: .failed, subscription: current.subscription,
-                failure: current.failure ?? .adapterConfigurationRejected, setupFailure: detail
+                failure: current.failure ?? .adapterConfigurationRejected, setupFailure: detail,
+                sharedWithAnotherApp: current.sharedWithAnotherApp
             )
             compatibilityReportStorage = report
             compatibilitySubject.send(report)
@@ -638,7 +680,8 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             source: previous?.source,
             stage: .disconnected,
             subscription: .notRequested,
-            failure: .disconnected
+            failure: .disconnected,
+            sharedWithAnotherApp: previous?.sharedWithAnotherApp
         )
     }
 
@@ -783,6 +826,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             self.obdDelegate?.connectionStateChanged(state: .connecting)
         }
         
+        noteWillConnect(to: peripheral, attempt: compatibilityAttempt)
         centralManager.connect(peripheral, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
         scheduleConnectTimeout(for: peripheral, attempt: compatibilityAttempt)
         if centralManager.isScanning {
@@ -872,6 +916,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     func didDisconnect(_: CBCentralManager, peripheral: CBPeripheral, error: Error?) {
         compatibilityLock.lock()
         defer { compatibilityLock.unlock() }
+        sharedAdapter.ownLinkEnded(peripheral.identifier, now: ProcessInfo.processInfo.systemUptime)
         guard peripheralManager.connectedPeripheral === peripheral else {
             obdDebug("Ignoring disconnect callback for a superseded peripheral", category: .bluetooth)
             return
@@ -1030,6 +1075,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         compatibilityLock.withLock { preparedPeripheralAttempt = compatibilityAttempt }
         // Deliberately no scheduleConnectTimeout and no .connecting state:
         // the request waits silently at the OS level until the adapter appears.
+        noteWillConnect(to: peripheral, attempt: compatibilityAttempt)
         centralManager.connect(peripheral, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
         return true
     }
@@ -1529,6 +1575,34 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             throw error
         }
     }
+
+    /// See `CommProtocol.forceAdapterReset()` and `BLECommandExchange.forceReset`.
+    ///
+    /// Never with another app on the adapter: its replies are what blocks setup, so a reset
+    /// clears nothing, breaks that app's session, and two apps doing it keep resetting each other.
+    /// Nor when that can't be told yet: the next retry can.
+    func forceAdapterReset() async throws -> Bool {
+        guard mayForceReset else { return false }
+        let compatibilityAttempt = compatibilityLock.withLock { activeCompatibilityAttempt }
+        let acquired = await commandSemaphore.wait()
+        guard acquired else { throw CancellationError() }
+        defer { commandSemaphore.signal() }
+        do {
+            guard isCurrentCompatibilityAttempt(compatibilityAttempt) else { throw CancellationError() }
+            let target = try commandTarget(expectedPeripheralID: nil, authorization: nil)
+            // Again: the attempt may have been superseded while the target was resolved.
+            guard isCurrentCompatibilityAttempt(compatibilityAttempt) else { throw CancellationError() }
+            try await commandExchange.forceReset(target: target)
+        } catch {
+            publishCommandFailure(error, attempt: compatibilityAttempt)
+            throw error
+        }
+        // The setup step that failed before this reported the channel as failed.
+        recordAdapterInitializationStarted(expectedAttempt: compatibilityAttempt)
+        return true
+    }
+
+    var receivedByteCount: Int? { messageProcessor.receivedByteCount }
 
     /// The terminal failure an optional command may report: never a timeout or cancellation.
     static func optionalCommandFailure(for error: Error) -> BLECompatibilityFailure? {

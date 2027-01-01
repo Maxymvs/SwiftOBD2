@@ -104,6 +104,14 @@ final class BLEAdapterBindingCache {
         return true
     }
 
+    /// The service a current record names, for adapters outside the built-in profiles.
+    func validatedServiceUUID(forPeripheralID peripheralID: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let record = loadPayload().entries[peripheralID]?.record, isCurrentProfile(record) else { return nil }
+        return record.serviceUUID
+    }
+
     /// Inferred channels are never persisted until ATI and ATE0 have both
     /// succeeded. Returns false when the supplied state lacks that evidence.
     @discardableResult

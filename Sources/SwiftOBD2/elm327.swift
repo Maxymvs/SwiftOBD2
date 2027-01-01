@@ -425,12 +425,69 @@ class ELM327 {
 
     /// Reset, then acknowledge each idempotent setting. A waking adapter can
     /// return an empty prompt or a late banner instead of the first acknowledgement.
-    /// Never replay a partial write, a timeout, a lost link or an addressing refusal.
+    /// Never replay a partial write, a lost link or an addressing refusal.
+    ///
+    /// When a step fails while the link still works, the adapter may be sending the last
+    /// connection's output, which keeps an ordinary reset from being written at all. Then the
+    /// reset is forced once and setup starts over, on this connection only.
     func adapterInitialization() async throws {
         resetState()
-        for command in AdapterSetupFailure.Command.allCases {
+        let connection = comm.adapterConnection
+        do {
+            try await configureAdapter(AdapterSetupFailure.Command.allCases)
+        } catch let failure as AdapterSetupFailure where failure.mayClearWithReset {
+            do {
+                guard comm.adapterConnection == connection else { throw CancellationError() }
+                guard try await comm.forceAdapterReset() else { throw failure }
+                obdWarning("Adapter setup forced a reset after: \(failure.localizedDescription)", category: .connection)
+                try await Task.sleep(nanoseconds: 500_000_000)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                if error is AdapterSetupFailure { throw error }
+                // The step that failed first says more than a reset without an answer.
+                throw AdapterSetupFailure(
+                    command: failure.command, reason: failure.reason,
+                    elapsedMilliseconds: failure.elapsedMilliseconds, attempt: failure.attempt,
+                    receivedBytes: comm.receivedByteCount, afterForcedReset: true
+                )
+            }
+            // From the ordinary reset on: the forced one only unblocked the stream.
+            try await configureAdapter(AdapterSetupFailure.Command.allCases, recovering: connection)
+        }
+    }
+
+    private func setupFailure(
+        _ command: AdapterSetupFailure.Command, error: Error, start: TimeInterval, attempt: Int, afterForcedReset: Bool
+    ) -> AdapterSetupFailure {
+        let reason: AdapterSetupFailure.Reason
+        switch error {
+        case BLEManagerError.noData: reason = .noData
+        case ELM327Error.invalidResponse: reason = .unexpectedReply
+        default:
+            switch BLEManager.commandCompatibilityFailure(for: error) {
+            case .adapterResponseTimedOut: reason = .timeout
+            case .writeFailed, .writeTimedOut: reason = .write
+            case .disconnected: reason = .disconnected
+            default: reason = .transport
+            }
+        }
+        return AdapterSetupFailure(
+            command: command, reason: reason,
+            elapsedMilliseconds: Int((ProcessInfo.processInfo.systemUptime - start) * 1000),
+            attempt: attempt, receivedBytes: comm.receivedByteCount,
+            afterForcedReset: afterForcedReset ? true : nil
+        )
+    }
+
+    /// - Parameter connection: Set after a forced reset: an adapter that replaced the one that
+    ///   was reset belongs to another setup and gets nothing from this one.
+    private func configureAdapter(
+        _ commands: [AdapterSetupFailure.Command], recovering connection: OBDAdapterConnectionSnapshot? = nil
+    ) async throws {
+        for command in commands {
             for attempt in 1...2 {
                 try Task.checkCancellation()
+                if let connection, comm.adapterConnection != connection { throw CancellationError() }
                 let start = ProcessInfo.processInfo.systemUptime
                 do {
                     if command == .reset {
@@ -448,27 +505,14 @@ class ELM327 {
                     break
                 } catch {
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                    let reason: AdapterSetupFailure.Reason
-                    switch error {
-                    case BLEManagerError.noData: reason = .noData
-                    case ELM327Error.invalidResponse: reason = .unexpectedReply
-                    default:
-                        switch BLEManager.commandCompatibilityFailure(for: error) {
-                        case .adapterResponseTimedOut: reason = .timeout
-                        case .writeFailed, .writeTimedOut: reason = .write
-                        case .disconnected: reason = .disconnected
-                        default: reason = .transport
-                        }
-                    }
-                    if attempt == 1, reason == .unexpectedReply || reason == .noData {
+                    let failure = setupFailure(
+                        command, error: error, start: start, attempt: attempt, afterForcedReset: connection != nil
+                    )
+                    if attempt == 1, failure.reason == .unexpectedReply || failure.reason == .noData {
                         try await Task.sleep(nanoseconds: 450_000_000)
                         continue
                     }
-                    throw AdapterSetupFailure(
-                        command: command, reason: reason,
-                        elapsedMilliseconds: Int((ProcessInfo.processInfo.systemUptime - start) * 1000),
-                        attempt: attempt
-                    )
+                    throw failure
                 }
             }
         }

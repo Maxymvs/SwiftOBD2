@@ -37,6 +37,12 @@ protocol CommProtocol {
     /// identity queries). Transports that publish compatibility state must not mark the
     /// connection failed when it times out.
     func sendOptionalCommand(_ command: String) async throws -> [String]
+    /// Resets the adapter without first proving its stream in sync. Connection setup only, after
+    /// the ordinary setup failed, and followed by the ordinary reset. False when this transport
+    /// has no such reset.
+    func forceAdapterReset() async throws -> Bool
+    /// Bytes received on the current link; nil when the transport doesn't count them.
+    var receivedByteCount: Int? { get }
     func disconnectPeripheral()
     func connectAsync(timeout: TimeInterval, peripheral: CBPeripheral?) async throws
     func scanForPeripherals() async throws
@@ -162,6 +168,10 @@ extension CommProtocol {
     func sendCommand(_ command: String, retries: Int, beforeEachWrite: @escaping () throws -> Void) async throws -> [String] {
         try await sendCommand(command, retries: retries, authorization: OBDWriteAuthorization(check: beforeEachWrite))
     }
+
+    func forceAdapterReset() async throws -> Bool { false }
+
+    var receivedByteCount: Int? { nil }
 
     var adapterConnection: OBDAdapterConnectionSnapshot { .none }
 
